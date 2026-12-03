@@ -1,7 +1,7 @@
 # atengk-mcp-server-api-client
 
 <p align="center">
-  <strong>面向 AI Agent 的通用 API 客户端 MCP Server（HTTP / REST / GraphQL 请求执行、OpenAPI / Swagger 解析、多环境与鉴权管理、响应断言与 cURL 互转）</strong>
+  <strong>面向 AI Agent 的零配置通用 API 联调客户端 MCP Server（HTTP/HTTPS、GraphQL、命名内存会话 ApiSession、SSE 流式响应与 WebSocket 全双工通信）</strong>
 </p>
 
 <p align="center">
@@ -32,12 +32,12 @@
 `atengk-mcp-server-api-client` 是一款面向 AI Agent / LLM 的 Model Context Protocol (MCP) API 客户端服务端，基于 **Python 3.11+ + MCP Python SDK v2 (`MCPServer`) + `httpx` + Pydantic v2** 构建。
 
 ### 当前基线与演进规划
-- **当前基线（`v0.1.0` 工程骨架）**：已完成标准化开源工程底座、CI/CD 质量门禁、提交/发版守卫及最小可运行 `MCPServer` 服务骨架（内置就绪探针工具 `ping`）。
-- **规划核心能力**：
-  - **多协议请求执行**：基于 `httpx.AsyncClient` 的异步 HTTP/REST/GraphQL 请求调用、超时防线、连接池与流式/大响应体安全裁剪；
-  - **OpenAPI / Swagger 契约解析**：导入并检索接口定义、自动生成合规测试参数；
-  - **多环境与鉴权管理**：隔离开发/测试/生产环境变量，支持 Bearer、API Key、Basic、OAuth2 与敏感头自动脱敏；
-  - **响应断言与 cURL 互转**：结构化提取 JSONPath / 响应校验规则，以及与标准 `cURL` 命令的双向转换。
+- **当前基线（`v0.1.0` 运行底座）**：已完成标准化开源工程底座、CI/CD 质量门禁、提交/发版守卫、`ServerConfig` 运行时配置、`--check` 环境自检探针与远端 Bearer 鉴权支撑。
+- **核心能力规划（16 个正交工具）**：
+  - **HTTP / HTTPS (`http_request`)**：基于 `httpx.AsyncClient` 的异步 HTTP/REST/GraphQL 请求执行、文件上传/落盘、光栅图 `ImageContent` 内联、轻量 JSONPath 提取与大文本自动截断落盘（遵循 ADR-0001 与 ADR-0002）；
+  - **命名内存会话 (`session_*`)**：基于 `ApiSession` 维护隔离 `CookieJar`、基础地址、默认请求头与默认网络参数，并跨 HTTP/SSE/WebSocket 复用；
+  - **SSE 流式响应 (`sse_*`)**：支持 `GET`/`POST` 单次聚合与后台 `SseSubscription` 环形缓冲游标增量读取；
+  - **WebSocket 全双工 (`ws_*`)**：基于 `websockets` 的一次性短交互与后台 `WsConnection` 长连接池（支持 `text`/`json`/`hex` 帧收发）。
 
 ---
 
@@ -89,18 +89,97 @@ uv run pytest
 }
 ```
 
-### 4. 内置就绪探针工具 (`ping`)
+### 4. 环境自检探针 (`--check` / `--doctor`)
 
-当前骨架内置最小就绪探针工具 `ping`，用于校验 MCP 服务端实例与客户端连通性：
+在首次部署或怀疑运行环境缺失依赖/权限异常时，可通过自检命令一次性核验 Python 版本、核心依赖与临时落盘目录状态（退出码 `0` 表示就绪，非 `0` 表示存在异常）：
 
-<!-- Tested-By: tests/test_smoke.py#test_create_mcp_server_and_call_ping_tool -->
+<!-- Tested-By: tests/test_config_and_doctor.py#test_doctor_check_reports_healthy_json_and_zero_exit -->
+```bash
+uv run mcp-server-api-client --check
+```
+
+预期输出示例（实际 `temp_dir.path` 随当前操作系统临时目录变化）：
+
+<!-- Tested-By: tests/test_config_and_doctor.py#test_doctor_check_reports_healthy_json_and_zero_exit -->
 ```json
 {
   "status": "ok",
-  "server": "mcp-server-api-client",
-  "version": "0.1.0"
+  "exit_code": 0,
+  "python": {
+    "ok": true,
+    "version": "3.12.14",
+    "minimum": "3.11"
+  },
+  "dependencies": {
+    "ok": true,
+    "packages": {
+      "mcp": { "ok": true, "version": "2.3.0", "error": null },
+      "httpx": { "ok": true, "version": "0.29.0", "error": null },
+      "websockets": { "ok": true, "version": "17.4", "error": null },
+      "pydantic": { "ok": true, "version": "2.14.4", "error": null }
+    }
+  },
+  "temp_dir": {
+    "ok": true,
+    "path": "<OS_TEMP>/mcp-server-api-client",
+    "error": null
+  }
 }
 ```
+
+### 5. CLI 参数、环境变量与远端鉴权
+
+服务端遵循 **零配置开箱即用**，所有运行期参数均可选；生效优先级为 **`CLI 参数 > MCP_API_CLIENT_* 环境变量 > 内置默认值`**。
+
+#### CLI 启动选项
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `-t`, `--transport` | `MCP_API_CLIENT_TRANSPORT` | `stdio` | 传输协议：`stdio`、`sse` 或 `streamable-http` |
+| `--host` | `MCP_API_CLIENT_HOST` | `127.0.0.1` | 远端模式绑定监听地址 |
+| `-p`, `--port` | `MCP_API_CLIENT_PORT` | `8000` | 远端模式绑定监听端口（`1-65535`） |
+| `--auth-token` | `MCP_API_CLIENT_AUTH_TOKEN` | 无 | 远端 `sse`/`streamable-http` 端点 Bearer 鉴权令牌 |
+| `--log-level` | `MCP_API_CLIENT_LOG_LEVEL` | `INFO` | 日志级别（`DEBUG`/`INFO`/`WARNING`/`ERROR`，严格输出到 `stderr`） |
+| `--check`, `--doctor` | — | `false` | 执行环境自检探针并向 `stdout` 输出 JSON 后退出 |
+| `-v`, `--version` | — | `false` | 输出当前版本号并退出 |
+
+#### 池化与响应边界环境变量
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `MCP_API_CLIENT_MAX_SSE_CONNECTIONS` | `20` | `SseSubscription` 后台订阅池活跃上限 |
+| `MCP_API_CLIENT_MAX_WS_CONNECTIONS` | `20` | `WsConnection` 后台连接池活跃上限 |
+| `MCP_API_CLIENT_RING_BUFFER_SIZE` | `200` | 单个后台连接保留的环形缓冲条目上限 |
+| `MCP_API_CLIENT_IDLE_TIMEOUT_SECONDS` | `600.0` | 后台连接空闲自动回收秒数 |
+| `MCP_API_CLIENT_MAX_BODY_CHARS` | `32768` | 文本响应返回前的默认截断字符上限 |
+| `MCP_API_CLIENT_TEMP_DIR` | `<OS_TEMP>/mcp-server-api-client` | 下载文件、二进制与超长文本自动落盘目录 |
+
+#### 远端 HTTP 传输与 Bearer 鉴权
+
+需要跨进程或远程接入 MCP 服务时，建议结合 `--auth-token` 校验 `Authorization: Bearer <token>` 请求头（绑定非本机回环地址却未配置令牌时，服务端会在 `stderr` 输出安全提示但不阻断启动）：
+
+<!-- Tested-By: tests/test_remote_auth.py#test_streamable_http_enforces_bearer_auth_when_token_configured -->
+```bash
+uv run mcp-server-api-client \
+  --transport streamable-http \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --auth-token YOUR_API_TOKEN
+```
+
+### 6. 标准领域错误码 (`ErrorCode`)
+
+除目标 API 返回的 HTTP `4xx`/`5xx` 作为正常响应回传外，网络、参数或连接池边界故障会统一转换为携带标准前缀的 MCP `ToolError`：
+
+<!-- Tested-By: tests/test_errors.py#test_api_client_error_converts_to_prefixed_tool_error -->
+| 错误码前缀 | 适用场景 |
+| :--- | :--- |
+| `[TIMEOUT]` | 连接、读取或流式等待超时 |
+| `[CONNECTION_ERROR]` | DNS 解析失败、连接拒绝或对端网络不可达 |
+| `[TLS_ERROR]` | `verify_ssl=True` 下证书校验失败或 TLS 握手异常 |
+| `[INVALID_PARAMS]` | 请求体载荷互斥、本地文件不存在、非法 Hex/JSONPath 等参数异常 |
+| `[NOT_FOUND]` | 访问不存在的 `ApiSession`、`SseSubscription` 或 `WsConnection` |
+| `[POOL_LIMIT]` | 活跃 `SseSubscription` 或 `WsConnection` 数量达到连接池上限 |
 
 ---
 
@@ -128,6 +207,8 @@ uv run pytest
 │   ├── CODEOWNERS                  # PR 代码属主自动指派配置
 │   ├── dependabot.yml              # GitHub Actions 与 Python 依赖月度自动巡检
 │   └── PULL_REQUEST_TEMPLATE.md    # Pull Request 标准模板
+├── docs/
+│   └── adr/                        # 架构决策记录 (ADR-0001 / ADR-0002)
 ├── scripts/
 │   ├── commit.sh                   # 规范化提交助手 (支持交互向导与 AI 非交互调用)
 │   └── release.sh                  # 发版防呆脚本 (支持 Pre-flight 自检与版本号递增)
@@ -135,9 +216,15 @@ uv run pytest
 │   └── mcp_server_api_client/      # MCP Server 核心源码包
 │       ├── __init__.py             # 包版本元数据入口
 │       ├── __main__.py             # CLI 启动入口 (stdio / sse / streamable-http)
-│       └── server.py               # MCPServer 服务构造与工具注册
+│       ├── config.py               # CLI 与 MCP_API_CLIENT_* 配置解析及 stderr 日志
+│       ├── doctor.py               # --check / --doctor 环境健康自检探针
+│       ├── errors.py               # 领域异常体系与 ToolError 语义转换
+│       └── server.py               # MCPServer 实例构造、生命周期管理与 Bearer 鉴权中间件
 ├── tests/
-│   └── test_smoke.py               # 基础包结构、探针工具与 CLI 冒烟测试
+│   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
+│   ├── test_errors.py              # 领域异常与 ToolError 转换测试
+│   ├── test_remote_auth.py         # SSE / Streamable-HTTP Bearer 鉴权测试
+│   └── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置
 ├── .dockerignore                   # Docker 构建上下文忽略配置
 ├── .editorconfig                   # 跨编辑器编码与缩进规范
@@ -145,6 +232,7 @@ uv run pytest
 ├── .gitignore                      # Python / uv 与通用忽略配置
 ├── AGENTS.md                       # Python (MCP SDK v2) 工程规范与 AI Agent 协作准则
 ├── CODE_OF_CONDUCT.md              # 社区行为准则
+├── CONTEXT.md                      # 领域统一语言词汇表 (ApiSession / SseSubscription / WsConnection)
 ├── CONTRIBUTING.md                 # 贡献指南与提交/发版规范
 ├── LICENSE                         # 开源许可证 (Apache-2.0)
 ├── pyproject.toml                  # Python 项目元数据、依赖与 Ruff/pytest 配置

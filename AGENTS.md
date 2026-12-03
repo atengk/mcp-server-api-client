@@ -46,7 +46,7 @@
   - **提炼自解释单元**：简单流转或透传逻辑无需步骤标注；复杂逻辑应优先提炼为命名清晰的私有辅助函数。
 - **清洁代码红线 (Clean Code)**：
   - **命名即文档**：优先通过严谨自解释的命名与常量/枚举表达语义，**严禁使用注释为硬编码或魔法值打补丁**；
-  - **意图与防御性说明**：行内注释聚焦说明“为什么这么做”与防御性决策（如超时限制、脱敏策略、SSR/SSRF 防护）；修改代码时同步修正或清理失效注释；
+  - **意图与防御性说明**：行内注释聚焦说明“为什么这么做”与防御性决策（如超时限制、流式缓冲与零脱敏边界）；修改代码时同步修正或清理失效注释；
   - **待办闭环**：严禁随手留空；外部依赖未就绪确需留待办时，统一规范为 `# TODO(Ateng): <原因与后续动作>`。
 
 ---
@@ -99,8 +99,8 @@
 ## 6. 信息安全与机密脱敏红线 (Zero-Secret Invariant)
 
 - **零明文不变量 (Zero-Secret Invariant)**：源码、配置、文档、脚本及测试中一律使用大写语义占位符（如 `YOUR_API_TOKEN`、`user@example.com`）或环境变量（如 `${API_KEY}`），严禁硬编码任何真实密钥、Token、Cookie 或隐私信息。
-- **HTTP 请求与日志脱敏防线**：记录调试日志或向 LLM 返回 HTTP 请求诊断信息时，默认必须对敏感请求头（如 `Authorization`、`Cookie`、`Set-Cookie`、`X-Api-Key` 等）进行掩码脱敏，防止凭据回流泄露。
-- **测试夹具语义化桩豁免**：单测仅允许使用明显无价值的语义化桩数据（如 `test-token`、`https://example.invalid` 或本地 `httpx.MockTransport`）。
+- **服务端日志与工程资产脱敏防线**：记录服务端 `stderr` 运行诊断日志时，必须对敏感字段（如 `--auth-token`、调试日志中的认证头）进行掩码脱敏；面向 API 联调的 MCP 工具请求/响应返回值遵循 [ADR-0001](./docs/adr/0001-transparent-unredacted-echo.md) 保持 100% 原样透明回显，不做环境变量替换或字段掩码。
+- **测试夹具语义化桩豁免**：单测仅允许使用明显无价值的语义化桩数据（如 `test-token`、`https://example.invalid` 或本地 `127.0.0.1` 回环测试桩）。
 
 ---
 
@@ -113,7 +113,7 @@
 - [ ] **测试真实有效性**：是否 100% 保留且未弱化存量单测？新增测试是否包含有约束力的真实断言？
 - [ ] **Stdio 通道纯净度**：源码中是否彻底杜绝了向 `stdout` 打印调试信息（`print`），全部日志均受控输出到 `stderr`？
 - [ ] **空安全与超时边界**：容器查询无匹配时是否均返回空容器？外部 HTTP 请求是否均配置显式超时并正确关闭客户端？
-- [ ] **机密脱敏 100%**：代码、日志、示例与测试中是否零真实凭据，敏感请求头/鉴权字段是否默认脱敏？
+- [ ] **机密脱敏 100%**：代码、`stderr` 日志、示例与测试中是否零真实凭据（工具调试输出遵循 ADR-0001 透明回显）？
 - [ ] **Python 现代类型规范**：是否全量采用 `X | None` 与原生容器类型（`list`/`dict`）？是否杜绝了可变默认参数？
 - [ ] **Python Pydantic v2 范式**：是否 100% 遵循 `model_config`、`@field_validator`、`.model_dump()` 与 `Field(...)`？
 - [ ] **Python 异步非阻塞**：`async def` 中是否绝无 `time.sleep`、`requests` 等同步阻塞调用？
@@ -131,7 +131,7 @@
   - **函数形参严禁使用任何可变对象作为默认值**（如 `headers: dict = {}` 或 `tags: list = []`），统一以 `None` 占位并在函数体内做显式兜底初始化。
 
 ### 8.2 Pydantic v2 强契约校验模型
-- **契约模型继承**：所有 MCP 工具复杂入参、结构化响应视图、环境配置与 OpenAPI 解析中间模型必须继承自 `pydantic.BaseModel`；
+- **契约模型继承**：所有 MCP 工具复杂入参、结构化响应视图与运行时配置模型必须继承自 `pydantic.BaseModel`；
 - **严格遵循 Pydantic v2 语法标准**：
   - 使用 `model_config = ConfigDict(...)`，**严禁使用 Pydantic v1 内部 `class Config:`**；
   - 使用 `@field_validator` 与 `@model_validator`，**严禁使用 `@validator` 与 `@root_validator`**；
@@ -145,14 +145,14 @@
 ### 8.4 MCP Server 分层解耦与传输纯净度
 - **推荐分层结构**：
   - `server.py` / `tools/`：`MCPServer` 实例与工具注册层（薄接入层，负责 Schema 对齐、参数转换与异常包装）；
-  - `core/` / `engine/`：HTTP/GraphQL 执行引擎、OpenAPI 解析器、环境变量与鉴权注入器、cURL 解析/生成器、断言与响应裁剪器；
+  - `core/` / `engine/`：HTTP/GraphQL 执行引擎、`ApiSession` 会话注册表、`SseSubscription`/`WsConnection` 异步缓冲池、响应分流与轻量 JSONPath 提取器；
   - `schemas/`：基于 Pydantic v2 的入参/出参 DTO 与配置模型；
-  - `config.py` & `__main__.py`：CLI 入口、`stderr` 受管日志配置与传输模式调度（`stdio` / `sse` / `streamable-http`）。
+  - `config.py`、`doctor.py`、`errors.py` & `__main__.py`：CLI 入口、环境自检、`ToolError` 错误映射、`stderr` 受管日志与传输模式调度（`stdio` / `sse` / `streamable-http`）。
 - **Stdio 通道不变量**：在 `stdio` 传输模式下，`sys.stdout` 专供 MCP JSON-RPC 帧使用，任何诊断日志或告警信息必须输出至 `sys.stderr`。
 
 ### 8.5 统一异常处理与防御性边界
-- 定义清晰的领域异常体系（如 `ApiClientError` 及其子类），携带可机器识别的错误码与中文可读诊断提示；
-- 工具返回或异常转换时不得向外透传原始内部堆栈或敏感环境变量、认证凭据；
+- 定义清晰的领域异常体系（如 `ApiClientError` 及其子类），携带可机器识别的错误码与中文可读诊断提示，并在 MCP 工具边界统一转换为 `ToolError`；
+- 工具返回或异常转换时不得向外透传原始内部堆栈或服务端自身敏感配置（如 `--auth-token`），目标接口请求与响应值遵循 ADR-0001 保持原样透明回显；
 - 若支持响应体返回给 LLM，必须默认施加合理的体积截断（Max Body Bytes）与二进制内容保护，防止超长响应撑爆上下文窗口。
 
 ### 8.6 代差排斥清单 (Forbidden Legacy APIs)
@@ -187,3 +187,19 @@
   2. 主动剥离 `assert` 与测试环境 Mock 桩，转化为地道可复用的生产用法；
   3. 严禁虚构尚未实现的参数、工具名或预期输出；推荐在文档代码块上方标注 `<!-- Tested-By: tests/... -->` 溯源标记。
 - **三板斧交付标准**：每个对外特性文档需完整包含 **场景痛点**、**最小可运行用例** 与 **真实预期输出**。
+
+---
+
+## Agent skills
+
+### Issue tracker
+
+本仓库使用 GitHub Issues（通过 `gh` CLI）跟踪需求、缺陷与规格说明。详见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+使用默认的 5 个标准分诊角色标签（`needs-triage`、`needs-info`、`ready-for-agent`、`ready-for-human`、`wontfix`）。详见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+采用单上下文（single-context）布局：根目录下维护单一 `CONTEXT.md` 与 `docs/adr/` 架构决策记录。详见 `docs/agents/domain.md`。

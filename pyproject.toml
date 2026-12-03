@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "atengk-mcp-server-api-client"
 version = "0.1.0"
-description = "面向 AI Agent 的通用 API 客户端 MCP Server：支持 HTTP/REST/GraphQL 请求执行、OpenAPI/Swagger 解析、多环境与鉴权管理、响应断言提取与 cURL 互转"
+description = "面向 AI Agent 的零配置通用 API 联调客户端 MCP Server：支持 HTTP/HTTPS、GraphQL、命名内存会话 ApiSession、SSE 流式响应与 WebSocket 全双工通信"
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [
@@ -15,12 +15,12 @@ requires-python = ">=3.11"
 keywords = [
     "mcp",
     "model-context-protocol",
-    "fastmcp",
     "api-client",
     "http",
     "rest",
     "graphql",
-    "openapi",
+    "sse",
+    "websocket",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -35,6 +35,7 @@ classifiers = [
 dependencies = [
     "mcp>=2.0.0",
     "httpx>=0.27.0",
+    "websockets>=14.0",
     "pydantic>=2.7.0",
 ]
 

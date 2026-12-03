@@ -6,111 +6,138 @@
 
 from __future__ import annotations
 
-import argparse
+import atexit
 import logging
+import signal
 import sys
-from collections.abc import Callable, Sequence
-from typing import Literal
+from collections.abc import Callable, Mapping, Sequence
+from types import FrameType
 
+import uvicorn
 from mcp.server.mcpserver import MCPServer
 
 from mcp_server_api_client import __version__
-from mcp_server_api_client.server import create_mcp_server
+from mcp_server_api_client.config import (
+    ServerConfig,
+    configure_logging,
+    is_loopback_host,
+    parse_config,
+)
+from mcp_server_api_client.doctor import run_doctor
+from mcp_server_api_client.server import (
+    LifecycleManager,
+    create_http_app,
+    create_mcp_server,
+)
 
-TransportMode = Literal["stdio", "sse", "streamable-http"]
 
+def _default_runner(mcp: MCPServer, config: ServerConfig) -> None:
+    if config.transport == "stdio":
+        mcp.run(transport="stdio")
+        return
 
-def configure_logging(level: str = "INFO") -> logging.Logger:
-    """初始化严格输出至标准错误流 (stderr) 的受管日志器，避免污染 stdio JSON-RPC 通道。
-
-    Args:
-        level: 日志级别名称，如 DEBUG、INFO、WARNING、ERROR。
-
-    Returns:
-        配置完成的模块日志记录器。
-    """
-    numeric_level = getattr(logging, level.upper(), logging.INFO)
-    logging.basicConfig(
-        level=numeric_level,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        stream=sys.stderr,
-        force=True,
+    app = create_http_app(mcp, config)
+    uv_config = uvicorn.Config(
+        app,
+        host=config.host,
+        port=config.port,
+        log_level=config.log_level.lower(),
     )
-    return logging.getLogger("mcp_server_api_client")
+    server = uvicorn.Server(uv_config)
+    import anyio
 
-
-def build_parser() -> argparse.ArgumentParser:
-    """构建命令行参数解析器。
-
-    Returns:
-        配置完成全部运行选项的 ArgumentParser 实例。
-    """
-    parser = argparse.ArgumentParser(
-        prog="mcp-server-api-client",
-        description="面向 AI Agent 的通用 API 客户端 MCP Server",
-    )
-    parser.add_argument(
-        "--transport",
-        choices=("stdio", "sse", "streamable-http"),
-        default="stdio",
-        help="MCP 传输协议模式（默认: stdio）",
-    )
-    parser.add_argument(
-        "--log-level",
-        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
-        default="INFO",
-        help="日志输出级别（默认: INFO，强制输出到 stderr）",
-    )
-    parser.add_argument(
-        "--version",
-        action="store_true",
-        help="打印版本号并退出",
-    )
-    return parser
-
-
-def _default_runner(mcp: MCPServer, transport: TransportMode) -> None:
-    mcp.run(transport=transport)
+    anyio.run(server.serve)
 
 
 def main(
     argv: Sequence[str] | None = None,
-    runner: Callable[[MCPServer, TransportMode], None] | None = None,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[[MCPServer, ServerConfig], None] | None = None,
 ) -> int:
-    """CLI 主入口函数，解析启动参数并运行 MCPServer 服务。
+    """CLI 主入口函数，解析配置并执行环境自检或启动 MCPServer 服务。
 
     Args:
-        argv: 命令行参数列表；为 None 时读取 sys.argv[1:]。
-        runner: 可选的服务运行回调（便于测试注入），默认调用 MCPServer.run。
+        argv: 命令行参数序列；为 None 时默认读取 sys.argv[1:]。
+        env: 环境变量映射；为 None 时默认读取 os.environ。
+        runner: 可选的服务运行回调（便于测试注入），默认按传输协议启动服务。
 
     Returns:
-        进程退出码（0 表示正常结束，非 0 表示启动异常）。
+        进程退出状态码（0 表示正常结束，非 0 表示自检或运行异常）。
     """
-    parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    # 1. 解析配置（优先级 CLI > 环境变量 > 默认值）并初始化 stderr 受管日志
+    try:
+        config = parse_config(argv=argv, env=env)
+    except ValueError as exc:
+        sys.stderr.write(f"配置参数校验失败: {exc}\n")
+        sys.stderr.flush()
+        return 1
 
-    if args.version:
+    if config.show_version:
         sys.stdout.write(f"mcp-server-api-client {__version__}\n")
         sys.stdout.flush()
         return 0
 
-    logger = configure_logging(level=args.log_level)
-    transport: TransportMode = args.transport
-    active_runner = runner if runner is not None else _default_runner
+    logger = configure_logging(level=config.log_level)
 
+    # 2. 若指定 --check / --doctor，向 stdout 输出结构化自检 JSON 后直接退出
+    if config.check:
+        report = run_doctor(config)
+        sys.stdout.write(report.to_json() + "\n")
+        sys.stdout.flush()
+        return report.exit_code
+
+    # 3. 绑定非回环远端地址且未设 --auth-token 时仅在 stderr 告警，不阻断零配置启动
+    if config.transport != "stdio" and not is_loopback_host(config.host) and not config.auth_token:
+        warning_msg = (
+            f"安全提示: {config.transport} 模式正在监听非回环地址 "
+            f"{config.host}:{config.port} 且未配置 --auth-token，"
+            "建议在生产或共享网络环境中启用 Bearer 鉴权。"
+        )
+        if logger.isEnabledFor(logging.WARNING):
+            logger.warning("%s", warning_msg)
+        else:
+            sys.stderr.write(f"[WARNING] {warning_msg}\n")
+            sys.stderr.flush()
+
+    # 4. 初始化退出清理管理器并启动 MCPServer 服务
+    lifecycle = LifecycleManager()
+    atexit.register(lifecycle.run_cleanup)
+
+    def _handle_termination(signum: int, _frame: FrameType | None) -> None:
+        logger.info("接收到终止信号 (%s)，正在执行资源清理...", signum)
+        lifecycle.run_cleanup()
+        raise SystemExit(0)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_termination)
+        except (ValueError, OSError) as exc:
+            logger.debug("当前线程或平台不支持注册信号处理器 (%s): %s", sig, exc)
+
+    active_runner = runner if runner is not None else _default_runner
     try:
-        mcp = create_mcp_server()
-        logger.info("正在启动 %s (transport=%s)", mcp.name, transport)
-        active_runner(mcp, transport)
+        mcp = create_mcp_server(config=config, lifecycle=lifecycle)
+        logger.info(
+            "正在启动 %s (transport=%s, host=%s, port=%d, auth_enabled=%s)",
+            mcp.name,
+            config.transport,
+            config.host,
+            config.port,
+            bool(config.auth_token),
+        )
+        active_runner(mcp, config)
     except KeyboardInterrupt:
         logger.info("收到中断信号，服务已停止。")
         return 0
     except Exception:
         logger.exception("MCP 服务运行发生未预期异常")
         return 1
+    finally:
+        lifecycle.run_cleanup()
+        atexit.unregister(lifecycle.run_cleanup)
 
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())
