@@ -379,6 +379,96 @@ uv run mcp-server-api-client \
 }
 ```
 
+### 9. SSE 流式响应 (`sse_request` / `sse_connect` / `sse_read_events` / `sse_list` / `sse_close`)
+
+针对大模型流式对话（`POST` + JSON Body 返回 `text/event-stream`）及后台长连接事件推送场景，支持单次聚合读取与受管 `SseSubscription` 后台环形缓冲池：
+
+- `sse_request`：支持全 HTTP 方法（默认 `GET`，常用 `POST`）、`params`、`headers`、`json`/`data`/`content`、`cookies`、`verify_ssl`、`follow_redirects`、`proxy` 与挂载 `ApiSession`（继承上下文并回写 `Set-Cookie`）；流式边界支持 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `30.0`）、`idle_timeout_seconds`、`max_events`（默认 `100`）、`stop_on_done`（默认遇到 `[DONE]` 正常结束）与 `parse_json`；
+- `sse_connect`：复用完整 HTTP 上下文与代理/TLS 配置，同步等待 HTTP 响应头握手成功后才创建受管 `SseSubscription` 并分配 `sse_id`（遇 `4xx`/`5xx`、非 SSE 响应或握手超时直接失败不留僵尸订阅）；
+- `sse_read_events`：默认推进内置游标并支持 `max_events`（默认 `50`）与 `timeout_seconds` 软等待（默认 `2.0s`，传 `0` 非阻塞排空），支持传入 `since_seq` 回放历史事件并报告溢出淘汰计数 `dropped_count`；
+- `sse_list` / `sse_close`：查看全部活跃订阅的缓冲与空闲时长快照，或按 `sse_id` 幂等关闭释放订阅（服务退出时自动全部清理）。
+
+<!-- Tested-By: tests/test_sse.py#test_sse_request_parses_w3c_events_post_session_and_stop_conditions -->
+```json
+{
+  "method": "POST",
+  "url": "https://api.example.com/sse/chat",
+  "session": "ai-chat",
+  "json": { "prompt": "hello-sse" },
+  "parse_json": true
+}
+```
+
+`sse_request` 返回示例：
+
+<!-- Tested-By: tests/test_sse.py#test_sse_request_parses_w3c_events_post_session_and_stop_conditions -->
+```json
+{
+  "status_code": 200,
+  "final_url": "https://api.example.com/sse/chat",
+  "events": [
+    {
+      "seq": 1,
+      "id": null,
+      "event": "message",
+      "data": { "prompt": "hello-sse" }
+    }
+  ],
+  "done_received": true,
+  "eof": true,
+  "timed_out": false
+}
+```
+
+`sse_connect` + `sse_read_events` + `sse_list` + `sse_close` 组合示例：
+
+<!-- Tested-By: tests/test_sse.py#test_sse_subscription_pool_cursor_replay_soft_wait_and_bounds -->
+```json
+// 1) sse_connect {"url": "https://api.example.com/sse/burst"} 返回:
+{
+  "sse_id": "sse-a1b2c3d4e5f6",
+  "status_code": 200,
+  "final_url": "https://api.example.com/sse/burst",
+  "session": null
+}
+
+// 2) sse_read_events {"sse_id": "sse-a1b2c3d4e5f6", "parse_json": true} 返回:
+{
+  "sse_id": "sse-a1b2c3d4e5f6",
+  "events": [
+    { "seq": 1, "id": "1", "event": "tick", "data": { "n": 1 } }
+  ],
+  "dropped_count": 0,
+  "timed_out": false,
+  "closed": false,
+  "error": null
+}
+
+// 3) sse_list {} 返回:
+{
+  "subscriptions": [
+    {
+      "sse_id": "sse-a1b2c3d4e5f6",
+      "url": "https://api.example.com/sse/burst",
+      "method": "GET",
+      "status_code": 200,
+      "session": null,
+      "closed": false,
+      "error": null,
+      "buffered_count": 3,
+      "unread_count": 0,
+      "dropped_count": 2,
+      "last_seq": 5,
+      "idle_seconds": 0.05
+    }
+  ],
+  "total": 1
+}
+
+// 4) sse_close {"sse_id": "sse-a1b2c3d4e5f6"} 返回:
+{ "sse_id": "sse-a1b2c3d4e5f6", "closed": true, "found": true }
+```
+
 ---
 
 ## 🚀 版本发版与发布
@@ -420,9 +510,11 @@ uv run mcp-server-api-client \
 │       ├── http_client.py          # 异步 HTTP/HTTPS 与 GraphQL 请求执行引擎
 │       ├── jsonpath.py             # 零外部依赖轻量纯 Python JSONPath 提取器
 │       ├── response_handler.py     # HTTP 响应分类、ImageContent 封装与文件落盘
-│       ├── schemas.py              # 请求参数校验、ApiSession 与响应输出 Pydantic v2 模型
+│       ├── ring_buffer.py          # 定容单调序号环形缓冲与软等待游标读取
+│       ├── schemas.py              # 请求参数校验、ApiSession 与流式响应 Pydantic v2 模型
 │       ├── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
-│       └── session_store.py        # 命名 ApiSession 内存注册表、CookieJar 与路径拼接
+│       ├── session_store.py        # 命名 ApiSession 内存注册表、CookieJar 与路径拼接
+│       └── sse_client.py           # W3C SSE 流解析器、单次采集与 SseSubscription 缓冲池
 ├── tests/
 │   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
 │   ├── test_errors.py              # 领域异常与 ToolError 转换测试
@@ -430,8 +522,10 @@ uv run mcp-server-api-client \
 │   ├── test_http_request.py        # http_request 全链路、TLS、重定向与大文本落盘测试
 │   ├── test_jsonpath.py            # 轻量 JSONPath 解析与异常语法单元测试
 │   ├── test_remote_auth.py         # SSE / Streamable-HTTP Bearer 鉴权测试
+│   ├── test_ring_buffer.py         # 有界环形缓冲序号、溢出计数与软等待单元测试
 │   ├── test_sessions.py            # ApiSession 增量维护与 http_request 跨请求复用测试
-│   └── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
+│   ├── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
+│   └── test_sse.py                 # sse_request 与 SseSubscription 缓冲池端到端测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置
 ├── .dockerignore                   # Docker 构建上下文忽略配置
 ├── .editorconfig                   # 跨编辑器编码与缩进规范

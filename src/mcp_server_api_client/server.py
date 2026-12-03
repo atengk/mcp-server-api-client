@@ -32,8 +32,16 @@ from mcp_server_api_client.schemas import (
     SessionClearResult,
     SessionListResult,
     SessionSetSpec,
+    SseBaseRequestSpec,
+    SseCloseResult,
+    SseConnectResult,
+    SseListResult,
+    SseReadEventsResult,
+    SseRequestResult,
+    SseRequestSpec,
 )
 from mcp_server_api_client.session_store import SessionStore
+from mcp_server_api_client.sse_client import SseSubscriptionPool, execute_sse_request
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -306,6 +314,207 @@ def _register_session_tools(mcp: MCPServer, session_store: SessionStore) -> None
         return await session_store.clear_session(session)
 
 
+def _register_sse_tools(
+    mcp: MCPServer,
+    session_store: SessionStore,
+    sse_pool: SseSubscriptionPool,
+) -> None:
+    @mcp.tool()
+    @wrap_tool_errors
+    async def sse_request(
+        url: str,
+        method: str = "GET",
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+        data: dict[str, Any] | None = None,
+        content: str | None = None,
+        cookies: dict[str, str] | None = None,
+        verify_ssl: bool | None = None,
+        follow_redirects: bool | None = None,
+        timeout_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
+        max_events: int = 100,
+        stop_on_done: bool = True,
+        parse_json: bool = False,
+        proxy: str | None = None,
+        session: str | None = None,
+    ) -> SseRequestResult:
+        """发起单次限时 SSE 流式请求并聚合返回事件列表（支持 GET 与 POST 请求体）。
+
+        Args:
+            url: 目标完整 URL 或挂载 ApiSession 时的相对路径。
+            method: HTTP 方法，默认 GET（支持 POST 等）。
+            params: 可选 URL 查询参数映射。
+            headers: 可选请求头键值对。
+            json: 可选 JSON 请求体，与 data/content 互斥。
+            data: 可选表单字典请求体，与 json/content 互斥。
+            content: 可选原始文本请求体，与 json/data 互斥。
+            cookies: 可选单次附加 Cookie 键值对。
+            verify_ssl: 是否校验 TLS 证书（未传时继承 ApiSession 或默认 True）。
+            follow_redirects: 是否自动跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）。
+            timeout_seconds: 总采集超时秒数（未传时继承 ApiSession 或默认 30.0）。
+            idle_timeout_seconds: 可选相邻事件空闲间隔超时秒数。
+            max_events: 单次最多收集的事件数，默认 100。
+            stop_on_done: 遇到 data == '[DONE]' 时是否正常终止收集，默认 True。
+            parse_json: 是否将合法 JSON 事件载荷自动解析为对象，默认 False。
+            proxy: 可选 HTTP/HTTPS 代理 URL。
+            session: 可选挂载的 ApiSession 名称。
+
+        Returns:
+            包含事件列表、结束标志与耗时的 SseRequestResult。
+
+        Raises:
+            ToolError: 参数非法 (`[INVALID_PARAMS]`)、会话缺失 (`[NOT_FOUND]`) 或
+                握手/网络异常 (`[CONNECTION_ERROR]`/`[TLS_ERROR]`/`[TIMEOUT]`) 时抛出。
+        """
+        try:
+            spec = SseRequestSpec(
+                url=url,
+                method=method,
+                params=params,
+                headers=headers,
+                json_body=json,
+                data=data,
+                content=content,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                follow_redirects=follow_redirects,
+                timeout_seconds=timeout_seconds,
+                idle_timeout_seconds=idle_timeout_seconds,
+                max_events=max_events,
+                stop_on_done=stop_on_done,
+                parse_json=parse_json,
+                proxy=proxy,
+                session=session,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await execute_sse_request(spec=spec, session_store=session_store)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def sse_connect(
+        url: str,
+        method: str = "GET",
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+        data: dict[str, Any] | None = None,
+        content: str | None = None,
+        cookies: dict[str, str] | None = None,
+        verify_ssl: bool | None = None,
+        follow_redirects: bool | None = None,
+        timeout_seconds: float | None = None,
+        proxy: str | None = None,
+        session: str | None = None,
+    ) -> SseConnectResult:
+        """建立受管后台 SseSubscription 长订阅（先验证 HTTP 握手成功后再纳入连接池）。
+
+        Args:
+            url: 目标完整 URL 或挂载 ApiSession 时的相对路径。
+            method: HTTP 方法，默认 GET（支持 POST 等）。
+            params: 可选 URL 查询参数映射。
+            headers: 可选请求头键值对。
+            json: 可选 JSON 请求体，与 data/content 互斥。
+            data: 可选表单字典请求体，与 json/content 互斥。
+            content: 可选原始文本请求体，与 json/data 互斥。
+            cookies: 可选附加 Cookie 键值对。
+            verify_ssl: 是否校验 TLS 证书（未传时继承 ApiSession 或默认 True）。
+            follow_redirects: 是否跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）。
+            timeout_seconds: 握手超时秒数（未传时继承 ApiSession 或默认 30.0）。
+            proxy: 可选代理 URL。
+            session: 可选挂载的 ApiSession 名称。
+
+        Returns:
+            分配的 sse_id 与握手响应详情。
+
+        Raises:
+            ToolError: 池超限 (`[POOL_LIMIT]`)、参数非法 (`[INVALID_PARAMS]`)、
+                会话缺失 (`[NOT_FOUND]`) 或握手失败
+                (`[CONNECTION_ERROR]`/`[TLS_ERROR]`/`[TIMEOUT]`)。
+        """
+        try:
+            spec = SseBaseRequestSpec(
+                url=url,
+                method=method,
+                params=params,
+                headers=headers,
+                json_body=json,
+                data=data,
+                content=content,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                follow_redirects=follow_redirects,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+                session=session,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await sse_pool.connect(spec)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def sse_read_events(
+        sse_id: str,
+        max_events: int = 50,
+        timeout_seconds: float = 2.0,
+        since_seq: int | None = None,
+        parse_json: bool = False,
+    ) -> SseReadEventsResult:
+        """从 SseSubscription 环形缓冲按游标增量读取或按 seq 回溯 SSE 事件。
+
+        Args:
+            sse_id: 目标 SseSubscription 唯一标识。
+            max_events: 单次最多返回事件数，默认 50。
+            timeout_seconds: 缓冲为空时的软等待秒数，默认 2.0（传 0 立即非阻塞返回）。
+            since_seq: 可选起始回溯序号（不推进内置游标），省略时按游标增量读取。
+            parse_json: 是否将合法 JSON data 解析为结构化对象，默认 False。
+
+        Returns:
+            包含事件列表、溢出计数 dropped_count、超时与关闭状态的 SseReadEventsResult。
+
+        Raises:
+            ToolError: 订阅不存在 (`[NOT_FOUND]`) 或参数非法 (`[INVALID_PARAMS]`) 时抛出。
+        """
+        return await sse_pool.read_events(
+            sse_id=sse_id,
+            max_events=max_events,
+            timeout_seconds=timeout_seconds,
+            since_seq=since_seq,
+            parse_json=parse_json,
+        )
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def sse_list() -> SseListResult:
+        """列出当前全部受管 SseSubscription 订阅概览及缓冲统计。
+
+        Returns:
+            包含 subscriptions 列表与总数的 SseListResult。
+        """
+        return await sse_pool.list_subscriptions()
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def sse_close(sse_id: str) -> SseCloseResult:
+        """幂等关闭指定 SseSubscription 并释放底层流任务。
+
+        Args:
+            sse_id: 目标 SseSubscription 唯一标识。
+
+        Returns:
+            包含 closed 与 found 布尔标识的关闭结果（不存在时返回 found=False）。
+
+        Raises:
+            ToolError: sse_id 为空时抛出 `[INVALID_PARAMS]`。
+        """
+        return await sse_pool.close_subscription(sse_id)
+
+
 def create_mcp_server(
     name: str = SERVER_NAME,
     config: ServerConfig | None = None,
@@ -324,6 +533,8 @@ def create_mcp_server(
     active_config = config if config is not None else ServerConfig()
     active_lifecycle = lifecycle if lifecycle is not None else LifecycleManager()
     session_store = SessionStore()
+    sse_pool = SseSubscriptionPool(config=active_config, session_store=session_store)
+    active_lifecycle.register(sse_pool.close_all)
     active_lifecycle.register(session_store.clear_all)
 
     @asynccontextmanager
@@ -333,6 +544,7 @@ def create_mcp_server(
                 "config": active_config,
                 "lifecycle": active_lifecycle,
                 "session_store": session_store,
+                "sse_pool": sse_pool,
             }
         finally:
             await active_lifecycle.aclose()
@@ -345,6 +557,7 @@ def create_mcp_server(
     )
     _register_http_tools(mcp, active_config, session_store)
     _register_session_tools(mcp, session_store)
+    _register_sse_tools(mcp, session_store, sse_pool)
     return mcp
 
 

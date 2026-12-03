@@ -17,7 +17,7 @@ from mcp_server_api_client.errors import ApiClientError, ErrorCode
 from mcp_server_api_client.schemas import (
     ApiSessionSnapshot,
     ApiSessionSummary,
-    HttpRequestSpec,
+    BaseHttpTargetSpec,
     SessionClearResult,
     SessionCookieItem,
     SessionListResult,
@@ -276,7 +276,10 @@ class SessionStore:
         async with self._lock:
             self._sessions.clear()
 
-    async def resolve_http_context(self, spec: HttpRequestSpec) -> ResolvedRequestContext:
+    async def resolve_http_context(
+        self,
+        spec: BaseHttpTargetSpec,
+    ) -> ResolvedRequestContext:
         """结合可选 ApiSession 解析单次 HTTP 请求最终生效的 URL、头部、CookieJar 与网络参数。
 
         Args:

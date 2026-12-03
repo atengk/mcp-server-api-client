@@ -49,13 +49,105 @@ def validate_session_name(value: str) -> str:
     return cleaned
 
 
-def validate_positive_timeout(value: float | None) -> float | None:
-    """校验超时秒数必须为有限正数。"""
+def validate_positive_timeout(
+    value: float | None,
+    *,
+    field_name: str = "timeout_seconds",
+    allow_zero: bool = False,
+) -> float | None:
+    """校验超时秒数必须为有限正数（或可选允许 0）。
+
+    Args:
+        value: 待校验的超时秒数，为 None 时原样透传。
+        field_name: 用于构造错误提示的字段名称。
+        allow_zero: 是否允许传入 0（用于非阻塞软等待）。
+
+    Returns:
+        校验通过的浮点数或 None。
+
+    Raises:
+        ValueError: 数值为 NaN/Inf、负数或不符合正数边界时抛出。
+    """
     if value is None:
         return None
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"timeout_seconds 必须为有限正数，当前值: {value!r}")
+    invalid = not math.isfinite(value) or (value < 0 if allow_zero else value <= 0)
+    if invalid:
+        desc = "非负有限数值" if allow_zero else "有限正数"
+        raise ValueError(f"{field_name} 必须为{desc}，当前值: {value!r}")
     return value
+
+
+def validate_http_url_and_payload(
+    *,
+    url: str,
+    session: str | None,
+    json_body: Any,
+    data: dict[str, Any] | None,
+    content: str | None,
+    files: FilesMapping | None = None,
+) -> None:
+    """校验 HTTP/SSE/WS 上下文共享的 URL 协议约束与请求体互斥边界。
+
+    Args:
+        url: 目标 URL 或相对路径。
+        session: 挂载的 ApiSession 名称，未挂载时要求 url 含 http/https 协议头。
+        json_body: 可选 JSON 请求体。
+        data: 可选表单字典请求体。
+        content: 可选原始文本请求体。
+        files: 可选 Multipart 上传文件映射。
+
+    Raises:
+        ValueError: URL 非法、非 http(s) 协议或请求体字段互斥冲突时抛出。
+    """
+    cleaned_url = url.strip()
+    if session is None:
+        validate_http_url(cleaned_url, allow_empty=False)
+    else:
+        parsed = urlparse(cleaned_url)
+        if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+            raise ValueError(f"仅支持 http:// 或 https:// 协议，当前 URL 无效: {url!r}")
+
+    if json_body is not None and any(x is not None for x in (data, content, files)):
+        raise ValueError("请求体参数互斥：json 不能与 data、content 或 files 同时传入")
+    if content is not None and any(x is not None for x in (data, files)):
+        raise ValueError("请求体参数互斥：content 不能与 data 或 files 同时传入")
+
+
+def validate_http_method(value: str) -> str:
+    """校验并归一化 HTTP 方法名。
+
+    Args:
+        value: 原始 HTTP 方法字符串。
+
+    Returns:
+        去空白并转为全大写的标准 HTTP 方法名。
+
+    Raises:
+        ValueError: 方法名为空或包含非 ASCII Token 字符时抛出。
+    """
+    cleaned = value.strip().upper()
+    if not cleaned or not cleaned.isascii() or not cleaned.replace("-", "").isalnum():
+        raise ValueError(f"非法的 HTTP 方法: {value!r}")
+    return cleaned
+
+
+def validate_proxy_override(value: str | None) -> str | None:
+    """校验可选 HTTP/HTTPS 代理 URL，保留空串以允许单次直连覆写。
+
+    Args:
+        value: 代理地址（None 表示继承，空串表示强制直连，非空串需为 http/https URL）。
+
+    Returns:
+        归一化后的代理地址、空串或 None。
+
+    Raises:
+        ValueError: 非空代理地址格式或协议非法时抛出。
+    """
+    if value is None:
+        return None
+    if value == "":
+        return ""
+    return validate_http_url(value, allow_empty=False)
 
 
 class FileUploadSpec(BaseModel):
@@ -86,8 +178,8 @@ FileInputItem = str | FileUploadSpec
 FilesMapping = dict[str, FileInputItem | list[FileInputItem]]
 
 
-class HttpRequestSpec(BaseModel):
-    """单次 HTTP/HTTPS 请求经过前置校验后的强契约规格模型。"""
+class BaseHttpTargetSpec(BaseModel):
+    """HTTP 与 SSE 请求模型共享的目标地址、方法、载荷及会话上下文校验基类。"""
 
     model_config = ConfigDict(frozen=True)
 
@@ -98,10 +190,6 @@ class HttpRequestSpec(BaseModel):
     json_body: Any = Field(default=None, description="JSON 请求体内容")
     data: dict[str, Any] | None = Field(default=None, description="表单字段字典")
     content: str | None = Field(default=None, description="原始文本请求体")
-    files: FilesMapping | None = Field(
-        default=None,
-        description="Multipart 上传文件映射，支持路径字符串、列表或描述符对象",
-    )
     cookies: dict[str, str] | None = Field(default=None, description="单次附加 Cookie 键值对")
     verify_ssl: bool | None = Field(
         default=None,
@@ -113,27 +201,15 @@ class HttpRequestSpec(BaseModel):
     )
     timeout_seconds: float | None = Field(
         default=None,
-        description="连接与读取超时秒数（未传时继承 ApiSession 或默认 30.0）",
+        description="连接与握手/读取超时秒数（未传时继承 ApiSession 或默认 30.0）",
     )
     proxy: str | None = Field(default=None, description="可选 HTTP/HTTPS 代理 URL")
     session: str | None = Field(default=None, description="可选挂载的 ApiSession 名称")
-    max_body_chars: int | None = Field(default=None, description="文本正文预览截断字符上限")
-    extract_path: str | None = Field(
-        default=None,
-        description="可选轻量 JSONPath 局部提取表达式（在截断前执行）",
-    )
-    save_to_path: str | None = Field(
-        default=None,
-        description="可选响应落盘路径（支持文件路径或目录路径）",
-    )
 
     @field_validator("method")
     @classmethod
     def _validate_method(cls, value: str) -> str:
-        cleaned = value.strip().upper()
-        if not cleaned or not cleaned.isascii() or not cleaned.replace("-", "").isalnum():
-            raise ValueError(f"非法的 HTTP 方法: {value!r}")
-        return cleaned
+        return validate_http_method(value)
 
     @field_validator("session")
     @classmethod
@@ -145,17 +221,48 @@ class HttpRequestSpec(BaseModel):
     @field_validator("proxy")
     @classmethod
     def _validate_proxy(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        # 允许显式传入 "" 用于单次覆盖 ApiSession.proxy 切回直连
-        if value == "":
-            return ""
-        return validate_http_url(value, allow_empty=False)
+        return validate_proxy_override(value)
 
     @field_validator("timeout_seconds")
     @classmethod
     def _validate_timeout(cls, value: float | None) -> float | None:
         return validate_positive_timeout(value)
+
+    def _payload_files(self) -> FilesMapping | None:
+        return None
+
+    @model_validator(mode="after")
+    def _validate_cross_fields(self) -> BaseHttpTargetSpec:
+        validate_http_url_and_payload(
+            url=self.url,
+            session=self.session,
+            json_body=self.json_body,
+            data=self.data,
+            content=self.content,
+            files=self._payload_files(),
+        )
+        return self
+
+
+class HttpRequestSpec(BaseHttpTargetSpec):
+    """单次 HTTP/HTTPS 请求经过前置校验后的强契约规格模型。"""
+
+    files: FilesMapping | None = Field(
+        default=None,
+        description="Multipart 上传文件映射，支持路径字符串、列表或描述符对象",
+    )
+    max_body_chars: int | None = Field(default=None, description="文本正文预览截断字符上限")
+    extract_path: str | None = Field(
+        default=None,
+        description="可选轻量 JSONPath 局部提取表达式（在截断前执行）",
+    )
+    save_to_path: str | None = Field(
+        default=None,
+        description="可选响应落盘路径（支持文件路径或目录路径）",
+    )
+
+    def _payload_files(self) -> FilesMapping | None:
+        return self.files
 
     @field_validator("max_body_chars")
     @classmethod
@@ -180,26 +287,6 @@ class HttpRequestSpec(BaseModel):
         if not value.strip():
             raise ValueError("save_to_path 不能为空字符串")
         return value
-
-    @model_validator(mode="after")
-    def _validate_cross_fields(self) -> HttpRequestSpec:
-        # 1. 无 ApiSession 时 url 必须为完整 http(s):// 地址；有 ApiSession 时允许相对路径
-        cleaned_url = self.url.strip()
-        if self.session is None:
-            validate_http_url(cleaned_url, allow_empty=False)
-        else:
-            parsed = urlparse(cleaned_url)
-            if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
-                raise ValueError(f"仅支持 http:// 或 https:// 协议，当前 URL 无效: {self.url!r}")
-
-        # 2. 仅允许 files 与 data 共存（Multipart 附带表单字段）；其余组合互斥
-        if self.json_body is not None and any(
-            x is not None for x in (self.data, self.content, self.files)
-        ):
-            raise ValueError("请求体参数互斥：json 不能与 data、content 或 files 同时传入")
-        if self.content is not None and any(x is not None for x in (self.data, self.files)):
-            raise ValueError("请求体参数互斥：content 不能与 data 或 files 同时传入")
-        return self
 
 
 class HttpResponseResult(BaseModel):
@@ -361,3 +448,124 @@ class SessionSetSpec(BaseModel):
     @classmethod
     def _check_timeout(cls, value: float | None) -> float | None:
         return validate_positive_timeout(value)
+
+
+class SseBaseRequestSpec(BaseHttpTargetSpec):
+    """SSE 单次采集与后台长订阅共用的 HTTP 请求入参校验模型。"""
+
+
+class SseRequestSpec(SseBaseRequestSpec):
+    """sse_request 单次限时流读取参数规格模型。"""
+
+    idle_timeout_seconds: float | None = Field(
+        default=None,
+        description="可选事件空闲间隔超时秒数",
+    )
+    max_events: int = Field(default=100, ge=1, description="单次最多采集事件条数")
+    stop_on_done: bool = Field(
+        default=True,
+        description="收到 data == '[DONE]' 时是否视为流正常结束",
+    )
+    parse_json: bool = Field(
+        default=False,
+        description="是否自动将合法 JSON 事件 data 解析为对象",
+    )
+
+    @field_validator("idle_timeout_seconds")
+    @classmethod
+    def _check_idle_timeout(cls, value: float | None) -> float | None:
+        return validate_positive_timeout(value, field_name="idle_timeout_seconds")
+
+
+class SseEventItem(BaseModel):
+    """单条解析后的 W3C SSE 事件结构模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    seq: int = Field(description="单调递增事件序号（从 1 开始）")
+    id: str | None = Field(default=None, description="W3C SSE 事件 id 字段（沿用 lastEventId）")
+    event: str = Field(default="message", description="事件类型名称，默认 message")
+    data: Any = Field(description="事件载荷（默认原始字符串；parse_json=True 时尽量解析为 JSON）")
+
+
+class SseRequestResult(BaseModel):
+    """sse_request 单次限时采集返回的聚合结果模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    status_code: int = Field(description="HTTP 响应状态码")
+    final_url: str = Field(description="最终请求 URL")
+    headers: dict[str, str | list[str]] = Field(default_factory=dict, description="响应头原样映射")
+    events: list[SseEventItem] = Field(default_factory=list, description="采集到的 SSE 事件列表")
+    done_received: bool = Field(default=False, description="是否捕获到 [DONE] 结束标志")
+    eof: bool = Field(default=False, description="流是否已自然结束")
+    timed_out: bool = Field(default=False, description="是否因总超时或空闲超时提前结束")
+    elapsed_ms: float = Field(description="本次采集总耗时（毫秒）")
+
+
+class SseConnectResult(BaseModel):
+    """sse_connect 握手成功创建的 SseSubscription 描述模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    sse_id: str = Field(description="SseSubscription 全局唯一标识符")
+    status_code: int = Field(description="握手响应状态码")
+    final_url: str = Field(description="握手最终请求 URL")
+    headers: dict[str, str | list[str]] = Field(default_factory=dict, description="握手响应头映射")
+    session: str | None = Field(default=None, description="关联的 ApiSession 名称")
+
+
+class SseReadEventsResult(BaseModel):
+    """sse_read_events 读取到的事件批次与游标状态模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    sse_id: str = Field(description="目标 SseSubscription 标识")
+    events: list[SseEventItem] = Field(
+        default_factory=list, description="本次读取到的 SSE 事件列表"
+    )
+    dropped_count: int = Field(default=0, description="因环形缓冲溢出而错过的事件数量")
+    timed_out: bool = Field(default=False, description="软等待期间是否因未到新事件而超时")
+    closed: bool = Field(default=False, description="底层流是否已关闭或结束")
+    error: str | None = Field(default=None, description="异常断开时的诊断原因")
+
+
+class SseSubscriptionSummary(BaseModel):
+    """sse_list 返回的单条 SseSubscription 概览信息。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    sse_id: str = Field(description="SseSubscription 唯一标识")
+    url: str = Field(description="订阅目标 URL")
+    method: str = Field(description="HTTP 请求方法")
+    status_code: int = Field(description="握手状态码")
+    session: str | None = Field(default=None, description="关联的 ApiSession 名称")
+    closed: bool = Field(description="流是否已关闭")
+    error: str | None = Field(default=None, description="流异常结束原因")
+    buffered_count: int = Field(description="当前环形缓冲内保留事件条数")
+    unread_count: int = Field(description="内置游标之后待消费事件数")
+    dropped_count: int = Field(description="该订阅累计发生环形淘汰的事件总数")
+    last_seq: int = Field(description="最新接收到的事件序号")
+    idle_seconds: float = Field(description="距最近一次收包或读取的空闲秒数")
+
+
+class SseListResult(BaseModel):
+    """sse_list 返回的订阅池快照模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    subscriptions: list[SseSubscriptionSummary] = Field(
+        default_factory=list,
+        description="活跃或尚未关闭清理的 SseSubscription 概览列表",
+    )
+    total: int = Field(description="订阅总数")
+
+
+class SseCloseResult(BaseModel):
+    """sse_close 返回的幂等关闭结果模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    sse_id: str = Field(description="目标 SseSubscription 标识")
+    closed: bool = Field(description="本次调用是否实际关闭并移除了订阅")
+    found: bool = Field(description="关闭前订阅是否存在")

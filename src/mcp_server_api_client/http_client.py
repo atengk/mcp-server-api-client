@@ -37,7 +37,16 @@ def _has_ssl_cause(exc: BaseException) -> bool:
     return False
 
 
-def _translate_httpx_error(exc: httpx.HTTPError, timeout_seconds: float) -> ApiClientError:
+def translate_httpx_error(exc: httpx.HTTPError, timeout_seconds: float) -> ApiClientError:
+    """将 httpx 传输层异常映射为标准领域 ApiClientError。
+
+    Args:
+        exc: httpx 抛出的传输或协议异常实例。
+        timeout_seconds: 当前请求生效的超时秒数，用于超时诊断提示。
+
+    Returns:
+        携带对应 ErrorCode 与中文诊断描述的 ApiClientError。
+    """
     detail = str(exc) or type(exc).__name__
     if _has_ssl_cause(exc):
         return ApiClientError(ErrorCode.TLS_ERROR, f"TLS 证书校验或握手失败: {detail}")
@@ -51,6 +60,42 @@ def _translate_httpx_error(exc: httpx.HTTPError, timeout_seconds: float) -> ApiC
     return ApiClientError(ErrorCode.CONNECTION_ERROR, f"HTTP 连接或传输失败: {detail}")
 
 
+def build_async_client_kwargs(
+    ctx: ResolvedRequestContext,
+    *,
+    use_read_timeout: bool = True,
+) -> dict[str, Any]:
+    """根据解析后的请求上下文构造 httpx.AsyncClient 初始化参数。
+
+    Args:
+        ctx: 经 SessionStore 解析后的最终请求上下文。
+        use_read_timeout: 是否启用 httpx 默认 Socket 读取超时（长流式订阅阶段由上层控制超时）。
+
+    Returns:
+        可直接解包传入 httpx.AsyncClient 的关键字参数字典。
+    """
+    timeout = (
+        httpx.Timeout(ctx.timeout_seconds)
+        if use_read_timeout
+        else httpx.Timeout(
+            connect=ctx.timeout_seconds,
+            read=None,
+            write=ctx.timeout_seconds,
+            pool=ctx.timeout_seconds,
+        )
+    )
+    kwargs: dict[str, Any] = {
+        "verify": ctx.verify_ssl,
+        "follow_redirects": ctx.follow_redirects,
+        "timeout": timeout,
+    }
+    if ctx.proxy is not None:
+        kwargs["proxy"] = ctx.proxy
+    if ctx.cookie_jar is not None:
+        kwargs["cookies"] = ctx.cookie_jar
+    return kwargs
+
+
 def _parse_cookie_pairs(raw_header: str) -> dict[str, str]:
     pairs: dict[str, str] = {}
     for segment in raw_header.split(";"):
@@ -62,29 +107,43 @@ def _parse_cookie_pairs(raw_header: str) -> dict[str, str]:
     return pairs
 
 
-def _build_effective_headers(
+def build_effective_headers(
     client: httpx.AsyncClient,
     ctx: ResolvedRequestContext,
-    spec: HttpRequestSpec,
+    method: str,
+    params: dict[str, Any] | None,
+    cookies: dict[str, str] | None,
 ) -> dict[str, str] | None:
+    """合并会话默认头、CookieJar 与单次临时 Cookie，构造最终请求头。
+
+    Args:
+        client: 目标 httpx.AsyncClient 实例，用于按需探测匹配的持久 Cookie。
+        ctx: 经 SessionStore 解析后的请求上下文。
+        method: 归一化 HTTP 方法名。
+        params: 可选 URL 查询参数映射。
+        cookies: 可选单次临时附加 Cookie 映射。
+
+    Returns:
+        合并后的请求头字典；无任何生效头部时返回 None。
+    """
     headers = dict(ctx.headers) if ctx.headers is not None else {}
     existing_cookie_key = next((k for k in headers if k.lower() == "cookie"), None)
-    has_manual_cookies = bool(spec.cookies) or existing_cookie_key is not None
+    has_manual_cookies = bool(cookies) or existing_cookie_key is not None
     if not has_manual_cookies:
         return headers if headers else None
 
     # 合并当前 URL 匹配的持久 Cookie 与单次临时值，防止覆写持久 Cookie 或污染 CookieJar
     merged_cookies: dict[str, str] = {}
     if ctx.cookie_jar is not None:
-        probe_req = client.build_request(spec.method, ctx.url, params=spec.params)
+        probe_req = client.build_request(method, ctx.url, params=params)
         jar_cookie_header = probe_req.headers.get("cookie")
         if jar_cookie_header:
             merged_cookies.update(_parse_cookie_pairs(jar_cookie_header))
 
     if existing_cookie_key is not None:
         merged_cookies.update(_parse_cookie_pairs(headers.pop(existing_cookie_key)))
-    if spec.cookies:
-        merged_cookies.update(spec.cookies)
+    if cookies:
+        merged_cookies.update(cookies)
 
     if merged_cookies:
         headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in merged_cookies.items())
@@ -170,15 +229,7 @@ async def execute_http_request(
         await asyncio.to_thread(_read_multipart_payload, file_entries) if file_entries else None
     )
 
-    client_kwargs: dict[str, Any] = {
-        "verify": ctx.verify_ssl,
-        "follow_redirects": ctx.follow_redirects,
-        "timeout": httpx.Timeout(ctx.timeout_seconds),
-    }
-    if ctx.proxy is not None:
-        client_kwargs["proxy"] = ctx.proxy
-    if ctx.cookie_jar is not None:
-        client_kwargs["cookies"] = ctx.cookie_jar
+    client_kwargs = build_async_client_kwargs(ctx, use_read_timeout=True)
 
     req_content = spec.content.encode("utf-8") if spec.content is not None else None
 
@@ -186,7 +237,9 @@ async def execute_http_request(
     start = time.perf_counter()
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            req_headers = _build_effective_headers(client, ctx, spec)
+            req_headers = build_effective_headers(
+                client, ctx, spec.method, spec.params, spec.cookies
+            )
             response = await client.request(
                 method=spec.method,
                 url=ctx.url,
@@ -204,7 +257,7 @@ async def execute_http_request(
                     client.cookies,
                 )
     except httpx.HTTPError as exc:
-        raise _translate_httpx_error(exc, ctx.timeout_seconds) from exc
+        raise translate_httpx_error(exc, ctx.timeout_seconds) from exc
     except (ValueError, UnicodeEncodeError, ImportError) as exc:
         raise ApiClientError(ErrorCode.INVALID_PARAMS, f"请求配置或编码非法: {exc}") from exc
 
