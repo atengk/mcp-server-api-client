@@ -183,7 +183,7 @@ uv run mcp-server-api-client \
 
 ### 7. 核心工具说明 (`http_request`)
 
-在需要零配置验证后端接口、调试 GraphQL、识别图形验证码、抽取大 JSON 局部字段或进行文件上传下载时，可直接调用 `http_request` 工具（支持全 HTTP 方法、`params`、`headers`、`json`/`data`/`content`、`files`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds`、`proxy`、`max_body_chars`、`extract_path` 与 `save_to_path`）：
+在需要零配置验证后端接口、调试 GraphQL、识别图形验证码、抽取大 JSON 局部字段或进行文件上传下载时，可直接调用 `http_request` 工具（支持全 HTTP 方法、`params`、`headers`、`json`/`data`/`content`、`files`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds`、`proxy`、`session`、`max_body_chars`、`extract_path` 与 `save_to_path`）：
 
 - **轻量 JSONPath 提取 (`extract_path`)**：在大 JSON 截断前执行提取（支持 `$`、`.`/`[]`、`[*]`、`[a:b]` 与 `..`）；
 - **光栅图多模态直出**：`<= 5MB` 光栅 `image/*` 且未传 `save_to_path` 时内联返回 `ImageContent`，超限自动落盘；`image/svg+xml` 返回文本源码；
@@ -311,6 +311,74 @@ uv run mcp-server-api-client \
 }
 ```
 
+### 8. 命名内存会话 (`session_set` / `session_get` / `session_list` / `session_clear`)
+
+在多步接口联调场景（如先登录获取 Token 或 `Set-Cookie`，再连续请求业务接口）中，可通过命名 `ApiSession` 集中维护 `base_url`、默认请求头、`CookieJar` 与网络默认值，并直接在 `http_request(session=...)` 中复用：
+
+- `session_set`：创建或增量合并更新会话（`headers` 按大小写无关合并及传 `null`/`None` 删除单键，`cookies` 按名称精确匹配更新及传 `null`/`None` 删除，`base_url`/`proxy` 传空字符串清空）；
+- `session_get` / `session_list`：查看单个会话完整快照（含 `CookieJar` 条目）或列出全部活跃会话摘要（不存在时 `session_get` 抛出 `[NOT_FOUND]`）；
+- `session_clear`：幂等清理指定会话（不存在时返回 `found=false`）；
+- `http_request(session=...)`：相对路径保留 `base_url` 前缀拼接，完整绝对 URL 覆盖 `base_url`；请求级 `headers` / `cookies` 与网络参数单次优先覆盖（传 `proxy: ""` 可单次切回直连），临时 `cookies` 不污染会话 `CookieJar`。
+
+<!-- Tested-By: tests/test_sessions.py#test_session_crud_incremental_merge_and_idempotent_clear -->
+```json
+{
+  "session": "admin-api",
+  "base_url": "https://api.example.com/v1",
+  "headers": {
+    "Authorization": "Bearer YOUR_API_TOKEN",
+    "X-Tenant": "t1"
+  },
+  "verify_ssl": false
+}
+```
+
+`session_set` / `session_get` 返回快照示例：
+
+<!-- Tested-By: tests/test_sessions.py#test_session_crud_incremental_merge_and_idempotent_clear -->
+```json
+{
+  "session": "admin-api",
+  "base_url": "https://api.example.com/v1",
+  "headers": {
+    "Authorization": "Bearer YOUR_API_TOKEN",
+    "X-Tenant": "t1"
+  },
+  "cookies": [],
+  "verify_ssl": false,
+  "follow_redirects": true,
+  "timeout_seconds": 30.0,
+  "proxy": null
+}
+```
+
+`session_list` 与 `session_clear` 示例：
+
+<!-- Tested-By: tests/test_sessions.py#test_session_crud_incremental_merge_and_idempotent_clear -->
+```json
+// session_list {} 返回:
+{
+  "sessions": [
+    {
+      "session": "admin-api",
+      "base_url": "https://api.example.com/v1",
+      "header_count": 2,
+      "cookie_count": 0,
+      "verify_ssl": false,
+      "proxy": null
+    }
+  ],
+  "total": 1
+}
+
+// session_clear {"session": "admin-api"} 返回:
+{
+  "session": "admin-api",
+  "cleared": true,
+  "found": true
+}
+```
+
 ---
 
 ## 🚀 版本发版与发布
@@ -352,8 +420,9 @@ uv run mcp-server-api-client \
 │       ├── http_client.py          # 异步 HTTP/HTTPS 与 GraphQL 请求执行引擎
 │       ├── jsonpath.py             # 零外部依赖轻量纯 Python JSONPath 提取器
 │       ├── response_handler.py     # HTTP 响应分类、ImageContent 封装与文件落盘
-│       ├── schemas.py              # 请求参数校验与响应输出 Pydantic v2 模型
-│       └── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
+│       ├── schemas.py              # 请求参数校验、ApiSession 与响应输出 Pydantic v2 模型
+│       ├── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
+│       └── session_store.py        # 命名 ApiSession 内存注册表、CookieJar 与路径拼接
 ├── tests/
 │   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
 │   ├── test_errors.py              # 领域异常与 ToolError 转换测试
@@ -361,6 +430,7 @@ uv run mcp-server-api-client \
 │   ├── test_http_request.py        # http_request 全链路、TLS、重定向与大文本落盘测试
 │   ├── test_jsonpath.py            # 轻量 JSONPath 解析与异常语法单元测试
 │   ├── test_remote_auth.py         # SSE / Streamable-HTTP Bearer 鉴权测试
+│   ├── test_sessions.py            # ApiSession 增量维护与 http_request 跨请求复用测试
 │   └── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置
 ├── .dockerignore                   # Docker 构建上下文忽略配置

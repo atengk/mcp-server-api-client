@@ -1,4 +1,4 @@
-"""HTTP 请求参数校验与响应结果输出的 Pydantic v2 强契约模型定义。
+"""HTTP 请求、响应结果与 ApiSession 会话管理的 Pydantic v2 强契约模型定义。
 
 @author Ateng
 @since 2026-12-03
@@ -15,6 +15,47 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from mcp_server_api_client.jsonpath import parse_jsonpath
 
 BodyType = Literal["empty", "text", "json", "binary", "image"]
+
+
+def validate_http_url(value: str, *, allow_empty: bool = False) -> str | None:
+    """校验并规范化 HTTP/HTTPS URL 字符串。
+
+    Args:
+        value: 待校验的 URL 字符串。
+        allow_empty: 是否允许空字符串代表清空或直连覆写。
+
+    Returns:
+        去除首尾空白后的合法 URL；allow_empty=True 且传入空串时返回 None。
+
+    Raises:
+        ValueError: URL 协议非 http/https 或缺少主机地址时抛出。
+    """
+    cleaned = value.strip()
+    if not cleaned:
+        if allow_empty:
+            return None
+        raise ValueError("URL 不能为空")
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"URL 必须包含有效的 http:// 或 https:// 协议与主机地址: {value!r}")
+    return cleaned
+
+
+def validate_session_name(value: str) -> str:
+    """校验并规范化 ApiSession 名称，不允许空字符串或纯空白。"""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("session 名称不能为空")
+    return cleaned
+
+
+def validate_positive_timeout(value: float | None) -> float | None:
+    """校验超时秒数必须为有限正数。"""
+    if value is None:
+        return None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"timeout_seconds 必须为有限正数，当前值: {value!r}")
+    return value
 
 
 class FileUploadSpec(BaseModel):
@@ -50,7 +91,7 @@ class HttpRequestSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    url: str = Field(description="目标完整 HTTP/HTTPS URL")
+    url: str = Field(description="目标完整 URL 或挂载 ApiSession 时的相对路径")
     method: str = Field(default="GET", description="归一化后的 HTTP 方法名称")
     params: dict[str, Any] | None = Field(default=None, description="URL 查询参数映射")
     headers: dict[str, str] | None = Field(default=None, description="请求头键值对映射")
@@ -62,10 +103,20 @@ class HttpRequestSpec(BaseModel):
         description="Multipart 上传文件映射，支持路径字符串、列表或描述符对象",
     )
     cookies: dict[str, str] | None = Field(default=None, description="单次附加 Cookie 键值对")
-    verify_ssl: bool = Field(default=True, description="是否校验服务端 TLS 证书")
-    follow_redirects: bool = Field(default=True, description="是否自动跟随 3xx 重定向")
-    timeout_seconds: float = Field(default=30.0, description="连接与读取超时秒数")
+    verify_ssl: bool | None = Field(
+        default=None,
+        description="是否校验服务端 TLS 证书（未传时继承 ApiSession 或默认 True）",
+    )
+    follow_redirects: bool | None = Field(
+        default=None,
+        description="是否自动跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）",
+    )
+    timeout_seconds: float | None = Field(
+        default=None,
+        description="连接与读取超时秒数（未传时继承 ApiSession 或默认 30.0）",
+    )
     proxy: str | None = Field(default=None, description="可选 HTTP/HTTPS 代理 URL")
+    session: str | None = Field(default=None, description="可选挂载的 ApiSession 名称")
     max_body_chars: int | None = Field(default=None, description="文本正文预览截断字符上限")
     extract_path: str | None = Field(
         default=None,
@@ -84,36 +135,27 @@ class HttpRequestSpec(BaseModel):
             raise ValueError(f"非法的 HTTP 方法: {value!r}")
         return cleaned
 
-    @field_validator("url")
+    @field_validator("session")
     @classmethod
-    def _validate_url(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("请求 URL 不能为空")
-        parsed = urlparse(cleaned)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"URL 必须包含有效的 http:// 或 https:// 协议与主机地址: {value!r}")
-        return cleaned
+    def _validate_session(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_session_name(value)
 
     @field_validator("proxy")
     @classmethod
     def _validate_proxy(cls, value: str | None) -> str | None:
         if value is None:
             return None
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("proxy 参数不能为空字符串")
-        parsed = urlparse(cleaned)
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"仅支持 http:// 或 https:// 代理地址，当前值无效: {value!r}")
-        return cleaned
+        # 允许显式传入 "" 用于单次覆盖 ApiSession.proxy 切回直连
+        if value == "":
+            return ""
+        return validate_http_url(value, allow_empty=False)
 
     @field_validator("timeout_seconds")
     @classmethod
-    def _validate_timeout(cls, value: float) -> float:
-        if not math.isfinite(value) or value <= 0:
-            raise ValueError(f"timeout_seconds 必须为有限正数，当前值: {value!r}")
-        return value
+    def _validate_timeout(cls, value: float | None) -> float | None:
+        return validate_positive_timeout(value)
 
     @field_validator("max_body_chars")
     @classmethod
@@ -140,8 +182,17 @@ class HttpRequestSpec(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _validate_payload_exclusivity(self) -> HttpRequestSpec:
-        # 仅允许 files 与 data 共存（Multipart 附带表单字段）；其余组合互斥
+    def _validate_cross_fields(self) -> HttpRequestSpec:
+        # 1. 无 ApiSession 时 url 必须为完整 http(s):// 地址；有 ApiSession 时允许相对路径
+        cleaned_url = self.url.strip()
+        if self.session is None:
+            validate_http_url(cleaned_url, allow_empty=False)
+        else:
+            parsed = urlparse(cleaned_url)
+            if parsed.scheme and parsed.scheme.lower() not in ("http", "https"):
+                raise ValueError(f"仅支持 http:// 或 https:// 协议，当前 URL 无效: {self.url!r}")
+
+        # 2. 仅允许 files 与 data 共存（Multipart 附带表单字段）；其余组合互斥
         if self.json_body is not None and any(
             x is not None for x in (self.data, self.content, self.files)
         ):
@@ -190,3 +241,123 @@ class HttpResponseResult(BaseModel):
         default=None,
         description="超长文本、二进制、大图片或显式 save_to_path 落盘后的文件路径",
     )
+
+
+class SessionCookieItem(BaseModel):
+    """ApiSession CookieJar 中单条 Cookie 详情模型（遵循 ADR-0001 原样展示）。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    name: str = Field(description="Cookie 名称")
+    value: str = Field(description="Cookie 原值")
+    domain: str = Field(description="作用域主机名")
+    path: str = Field(description="作用域路径")
+    expires: int | None = Field(default=None, description="过期 Unix 时间戳（会话 Cookie 为 None）")
+    secure: bool = Field(default=False, description="是否仅限 HTTPS 发送")
+
+
+class ApiSessionSnapshot(BaseModel):
+    """session_set 与 session_get 返回的 ApiSession 完整状态快照。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    session: str = Field(description="ApiSession 唯一名称")
+    base_url: str | None = Field(default=None, description="会话基础 URL（可选）")
+    headers: dict[str, str] = Field(default_factory=dict, description="默认请求头映射（原样展示）")
+    cookies: list[SessionCookieItem] = Field(
+        default_factory=list,
+        description="当前 CookieJar 中保留的全部 Cookie 条目",
+    )
+    verify_ssl: bool = Field(default=True, description="默认是否校验 TLS 证书")
+    follow_redirects: bool = Field(default=True, description="默认是否自动跟随重定向")
+    timeout_seconds: float = Field(default=30.0, description="默认请求超时秒数")
+    proxy: str | None = Field(default=None, description="默认代理 URL")
+
+
+class ApiSessionSummary(BaseModel):
+    """session_list 返回的单条 ApiSession 概览条目。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    session: str = Field(description="ApiSession 唯一名称")
+    base_url: str | None = Field(default=None, description="会话基础 URL")
+    header_count: int = Field(description="默认请求头条目数量")
+    cookie_count: int = Field(description="CookieJar 中的 Cookie 数量")
+    verify_ssl: bool = Field(description="默认 TLS 校验开关")
+    proxy: str | None = Field(default=None, description="默认代理 URL")
+
+
+class SessionListResult(BaseModel):
+    """session_list 返回的活跃 ApiSession 列表结果。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    sessions: list[ApiSessionSummary] = Field(
+        default_factory=list,
+        description="活跃 ApiSession 概览列表（无会话时为空列表）",
+    )
+    total: int = Field(description="活跃 ApiSession 总数")
+
+
+class SessionClearResult(BaseModel):
+    """session_clear 返回的幂等清理结果。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    session: str = Field(description="目标 ApiSession 名称")
+    cleared: bool = Field(description="本次调用是否实际移除了会话")
+    found: bool = Field(description="清理前该会话是否存在")
+
+
+class SessionSetSpec(BaseModel):
+    """session_set 工具入参经过前置校验后的增量更新规格模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    session: str = Field(description="目标 ApiSession 唯一名称")
+    base_url: str | None = Field(default=None, description="可选基础 URL（传空串清空）")
+    headers: dict[str, str | None] | None = Field(
+        default=None,
+        description="可选默认请求头增量映射（None 值删键）",
+    )
+    cookies: dict[str, str | None] | None = Field(
+        default=None,
+        description="可选 Cookie 增量映射（None 值删键）",
+    )
+    verify_ssl: bool | None = Field(default=None, description="可选默认 TLS 校验开关")
+    follow_redirects: bool | None = Field(default=None, description="可选默认重定向跟随开关")
+    timeout_seconds: float | None = Field(default=None, description="可选默认超时秒数")
+    proxy: str | None = Field(default=None, description="可选默认代理 URL（传空串清空）")
+
+    @field_validator("session")
+    @classmethod
+    def _check_session(cls, value: str) -> str:
+        return validate_session_name(value)
+
+    @field_validator("base_url")
+    @classmethod
+    def _check_base_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        # 保留 "" 语义以区分“未传（维持现状）”与“传空串（显式清空）”
+        if not value.strip():
+            return ""
+        validated = validate_http_url(value, allow_empty=False)
+        assert validated is not None
+        return validated
+
+    @field_validator("proxy")
+    @classmethod
+    def _check_proxy(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            return ""
+        validated = validate_http_url(value, allow_empty=False)
+        assert validated is not None
+        return validated
+
+    @field_validator("timeout_seconds")
+    @classmethod
+    def _check_timeout(cls, value: float | None) -> float | None:
+        return validate_positive_timeout(value)

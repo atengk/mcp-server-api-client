@@ -1,4 +1,4 @@
-"""MCPServer 服务端实例构造、生命周期清理与远端 HTTP 传输应用工厂模块。
+"""MCPServer 服务端实例构造、生命周期清理、工具注册与远端 Bearer 鉴权模块。
 
 @author Ateng
 @since 2026-12-03
@@ -25,7 +25,15 @@ from mcp_server_api_client import __version__
 from mcp_server_api_client.config import LOGGER_NAME, ServerConfig
 from mcp_server_api_client.errors import ApiClientError, ErrorCode, wrap_tool_errors
 from mcp_server_api_client.http_client import execute_http_request
-from mcp_server_api_client.schemas import FilesMapping, HttpRequestSpec
+from mcp_server_api_client.schemas import (
+    ApiSessionSnapshot,
+    FilesMapping,
+    HttpRequestSpec,
+    SessionClearResult,
+    SessionListResult,
+    SessionSetSpec,
+)
+from mcp_server_api_client.session_store import SessionStore
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -123,38 +131,11 @@ def _verify_bearer_header(header_value: str, expected_token: str) -> bool:
     return secrets.compare_digest(token.strip(), expected_token)
 
 
-def create_mcp_server(
-    name: str = SERVER_NAME,
-    config: ServerConfig | None = None,
-    lifecycle: LifecycleManager | None = None,
-) -> MCPServer:
-    """构建并初始化 MCPServer 服务实例，挂载配置与生命周期钩子。
-
-    Args:
-        name: MCP 服务实例名称，默认为 mcp-server-api-client。
-        config: 可选运行时配置对象；未传入时回落至默认 ServerConfig。
-        lifecycle: 可选生命周期清理管理器，供后续有状态池注册关闭钩子并在退出时释放。
-
-    Returns:
-        已配置基础元信息与生命周期上下文的 MCPServer 实例。
-    """
-    active_config = config if config is not None else ServerConfig()
-    active_lifecycle = lifecycle if lifecycle is not None else LifecycleManager()
-
-    @asynccontextmanager
-    async def _lifespan(_server: MCPServer[Any]) -> AsyncIterator[dict[str, Any]]:
-        try:
-            yield {"config": active_config, "lifecycle": active_lifecycle}
-        finally:
-            await active_lifecycle.aclose()
-
-    mcp = MCPServer(
-        name=name,
-        instructions=SERVER_INSTRUCTIONS,
-        version=__version__,
-        lifespan=_lifespan,
-    )
-
+def _register_http_tools(
+    mcp: MCPServer,
+    config: ServerConfig,
+    session_store: SessionStore,
+) -> None:
     @mcp.tool()
     @wrap_tool_errors
     async def http_request(
@@ -167,30 +148,32 @@ def create_mcp_server(
         content: str | None = None,
         files: FilesMapping | None = None,
         cookies: dict[str, str] | None = None,
-        verify_ssl: bool = True,
-        follow_redirects: bool = True,
-        timeout_seconds: float = 30.0,
+        verify_ssl: bool | None = None,
+        follow_redirects: bool | None = None,
+        timeout_seconds: float | None = None,
         proxy: str | None = None,
+        session: str | None = None,
         max_body_chars: int | None = None,
         extract_path: str | None = None,
         save_to_path: str | None = None,
     ) -> CallToolResult:
-        """向任意 HTTP/HTTPS 或 GraphQL 端点发起请求，支持媒体内联、JSONPath 提取与文件上传落盘。
+        """向任意 HTTP/HTTPS 或 GraphQL 端点发起请求，支持 ApiSession 复用、媒体内联与落盘。
 
         Args:
-            url: 目标 HTTP/HTTPS 完整地址（放行 localhost 与内网地址）。
+            url: 目标完整 URL 或挂载 ApiSession 时的相对路径（放行 localhost 与内网地址）。
             method: HTTP 方法（GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS 等），默认 GET。
             params: 可选 URL 查询参数键值对。
-            headers: 可选请求头键值对（遵循 ADR-0001 原样透明回显）。
+            headers: 可选请求头键值对（挂载 ApiSession 时按大小写无关浅合并覆盖）。
             json: 可选 JSON 请求体，与 data/content/files 互斥。
             data: 可选表单字典请求体，允许与 files 共存。
             content: 可选原始文本请求体，与 json/data/files 互斥。
             files: 可选 Multipart 上传文件映射（本地路径、路径列表或描述符对象）。
-            cookies: 可选单次附加 Cookie 键值对（不随跨域重定向透传）。
-            verify_ssl: 是否校验服务端 TLS 证书，默认 True；自签环境可传 False。
-            follow_redirects: 是否自动跟随 3xx 重定向，默认 True。
-            timeout_seconds: 请求超时秒数，默认 30.0。
-            proxy: 可选 HTTP/HTTPS 代理 URL。
+            cookies: 可选单次附加 Cookie 键值对（不污染 ApiSession 持久 CookieJar）。
+            verify_ssl: 是否校验 TLS 证书（未传时继承 ApiSession 或默认 True）。
+            follow_redirects: 是否自动跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）。
+            timeout_seconds: 请求超时秒数（未传时继承 ApiSession 或默认 30.0）。
+            proxy: 可选 HTTP/HTTPS 代理 URL（未传时继承 ApiSession 默认配置）。
+            session: 可选挂载的 ApiSession 名称，自动注入 base_url/头/Cookie 并持久化 Set-Cookie。
             max_body_chars: 可选文本响应预览截断上限，超出自动落盘。
             extract_path: 可选轻量 JSONPath 表达式，在响应截断前提取局部字段。
             save_to_path: 可选响应落盘路径（支持文件路径或目录自动推断文件名）。
@@ -199,8 +182,8 @@ def create_mcp_server(
             包含结构化响应元信息（及 <=5MB 光栅图片时的 ImageContent）的 CallToolResult。
 
         Raises:
-            ToolError: 当参数校验/文件读取失败 (`[INVALID_PARAMS]`)、TLS 校验失败 (`[TLS_ERROR]`)、
-                超时 (`[TIMEOUT]`) 或网络不可达 (`[CONNECTION_ERROR]`) 时抛出。
+            ToolError: 参数/文件校验失败 (`[INVALID_PARAMS]`)、会话缺失 (`[NOT_FOUND]`)、
+                TLS 失败 (`[TLS_ERROR]`)、超时 (`[TIMEOUT]`) 或连接失败 (`[CONNECTION_ERROR]`)。
         """
         try:
             spec = HttpRequestSpec(
@@ -217,6 +200,7 @@ def create_mcp_server(
                 follow_redirects=follow_redirects,
                 timeout_seconds=timeout_seconds,
                 proxy=proxy,
+                session=session,
                 max_body_chars=max_body_chars,
                 extract_path=extract_path,
                 save_to_path=save_to_path,
@@ -224,9 +208,143 @@ def create_mcp_server(
         except ValidationError as exc:
             raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
 
-        outcome = await execute_http_request(config=active_config, spec=spec)
+        outcome = await execute_http_request(
+            config=config,
+            spec=spec,
+            session_store=session_store,
+        )
         return outcome.to_call_tool_result()
 
+
+def _register_session_tools(mcp: MCPServer, session_store: SessionStore) -> None:
+    @mcp.tool()
+    @wrap_tool_errors
+    async def session_set(
+        session: str,
+        base_url: str | None = None,
+        headers: dict[str, str | None] | None = None,
+        cookies: dict[str, str | None] | None = None,
+        verify_ssl: bool | None = None,
+        follow_redirects: bool | None = None,
+        timeout_seconds: float | None = None,
+        proxy: str | None = None,
+    ) -> ApiSessionSnapshot:
+        """创建或增量合并更新命名内存 ApiSession。
+
+        Args:
+            session: 会话唯一名称（如 admin-api）。
+            base_url: 可选基础地址（传空字符串可清空既有 base_url）。
+            headers: 可选默认请求头增量映射（值设为 None 可移除对应旧头）。
+            cookies: 可选预置 Cookie 增量映射（值设为 None 可移除对应 Cookie）。
+            verify_ssl: 可选默认 TLS 证书校验开关（新建会话默认 True）。
+            follow_redirects: 可选默认重定向跟随开关（新建会话默认 True）。
+            timeout_seconds: 可选默认超时秒数（新建会话默认 30.0）。
+            proxy: 可选默认 HTTP/HTTPS 代理 URL（传空字符串可清空既有 proxy）。
+
+        Returns:
+            更新后的 ApiSessionSnapshot 完整快照（含 CookieJar 条目详情）。
+
+        Raises:
+            ToolError: 参数非法时抛出 `[INVALID_PARAMS]`。
+        """
+        try:
+            spec = SessionSetSpec(
+                session=session,
+                base_url=base_url,
+                headers=headers,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                follow_redirects=follow_redirects,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await session_store.set_session(spec)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def session_get(session: str) -> ApiSessionSnapshot:
+        """读取指定命名 ApiSession 的完整状态快照（含 CookieJar 详情）。
+
+        Args:
+            session: 目标 ApiSession 名称。
+
+        Returns:
+            包含基础地址、默认头、网络参数与 CookieJar 详情的 ApiSessionSnapshot。
+
+        Raises:
+            ToolError: 会话不存在时抛出 `[NOT_FOUND]`，名称为空时抛出 `[INVALID_PARAMS]`。
+        """
+        return await session_store.get_session(session)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def session_list() -> SessionListResult:
+        """列出当前全部活跃的命名 ApiSession 概览列表。
+
+        Returns:
+            包含 sessions 概览数组与总数的 SessionListResult（无会话时返回空列表）。
+        """
+        return await session_store.list_sessions()
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def session_clear(session: str) -> SessionClearResult:
+        """幂等清除指定命名 ApiSession，不强行中断已建连的 SSE/WS 连接。
+
+        Args:
+            session: 待清理的 ApiSession 名称。
+
+        Returns:
+            包含 cleared 与 found 布尔标识的清理结果（不存在时返回 found=False）。
+
+        Raises:
+            ToolError: 会话名为空时抛出 `[INVALID_PARAMS]`。
+        """
+        return await session_store.clear_session(session)
+
+
+def create_mcp_server(
+    name: str = SERVER_NAME,
+    config: ServerConfig | None = None,
+    lifecycle: LifecycleManager | None = None,
+) -> MCPServer:
+    """构建并初始化 MCPServer 服务实例，注册工具并挂载生命周期钩子。
+
+    Args:
+        name: MCP 服务实例名称，默认为 mcp-server-api-client。
+        config: 可选运行时配置对象；未传入时回落至默认 ServerConfig。
+        lifecycle: 可选生命周期清理管理器，供有状态注册表在退出时释放资源。
+
+    Returns:
+        已配置工具与生命周期上下文的 MCPServer 实例。
+    """
+    active_config = config if config is not None else ServerConfig()
+    active_lifecycle = lifecycle if lifecycle is not None else LifecycleManager()
+    session_store = SessionStore()
+    active_lifecycle.register(session_store.clear_all)
+
+    @asynccontextmanager
+    async def _lifespan(_server: MCPServer[Any]) -> AsyncIterator[dict[str, Any]]:
+        try:
+            yield {
+                "config": active_config,
+                "lifecycle": active_lifecycle,
+                "session_store": session_store,
+            }
+        finally:
+            await active_lifecycle.aclose()
+
+    mcp = MCPServer(
+        name=name,
+        instructions=SERVER_INSTRUCTIONS,
+        version=__version__,
+        lifespan=_lifespan,
+    )
+    _register_http_tools(mcp, active_config, session_store)
+    _register_session_tools(mcp, session_store)
     return mcp
 
 
