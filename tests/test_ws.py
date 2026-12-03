@@ -319,7 +319,12 @@ async def test_ws_connection_pool_duplex_cursor_close_info_and_limits(
         # 3. 环形缓冲淘汰、max_messages 分页与 since_seq 回放 + 双向 text/json/hex 发送
         c_burst = await mcp.call_tool("ws_connect", {"url": f"{ws_base}/ws/burst?count=5"})
         burst_id = c_burst.structured_content["ws_id"]  # type: ignore[index]
-        await asyncio.sleep(0.08)
+        for _ in range(25):
+            snap = await mcp.call_tool("ws_list", {})
+            conns = {c["ws_id"]: c for c in snap.structured_content["connections"]}  # type: ignore[index]
+            if conns.get(burst_id, {}).get("last_seq", 0) >= 5:
+                break
+            await asyncio.sleep(0.02)
 
         p1 = await mcp.call_tool(
             "ws_recv",
@@ -348,14 +353,19 @@ async def test_ws_connection_pool_duplex_cursor_close_info_and_limits(
             "ws_send",
             {"ws_id": burst_id, "message": "cafebabe", "format": "hex"},
         )
-        r_duplex = await mcp.call_tool(
-            "ws_recv",
-            {"ws_id": burst_id, "max_messages": 10, "timeout_seconds": 1.0},
-        )
-        assert [
-            (m["frame_type"], m["data"])
-            for m in r_duplex.structured_content["messages"]  # type: ignore[index]
-        ] == [
+        collected_duplex: list[tuple[str, str]] = []
+        for _ in range(5):
+            if len(collected_duplex) >= 2:
+                break
+            r_duplex = await mcp.call_tool(
+                "ws_recv",
+                {"ws_id": burst_id, "max_messages": 10, "timeout_seconds": 1.0},
+            )
+            collected_duplex.extend(
+                (m["frame_type"], m["data"])
+                for m in r_duplex.structured_content["messages"]  # type: ignore[index]
+            )
+        assert collected_duplex == [
             ("text", 'duplex:{"ping": 1}'),
             ("binary", "cafebabe02"),
         ]
@@ -382,12 +392,19 @@ async def test_ws_connection_pool_duplex_cursor_close_info_and_limits(
             await mcp.call_tool("ws_connect", {"url": f"{ws_base}/ws/quiet"})
         assert "[POOL_LIMIT]" in str(pool_err.value)
 
-        await asyncio.sleep(0.08)
-        r_bye = await mcp.call_tool("ws_recv", {"ws_id": peer_id, "timeout_seconds": 0.5})
-        assert r_bye.structured_content["messages"][0]["data"] == "bye-msg"  # type: ignore[index]
-        assert r_bye.structured_content["closed"] is True  # type: ignore[index]
-        assert r_bye.structured_content["close_code"] == 4001  # type: ignore[index]
-        assert r_bye.structured_content["close_reason"] == "session expired by peer"  # type: ignore[index]
+        bye_texts: list[str] = []
+        bye_meta: dict[str, Any] = {}
+        for _ in range(5):
+            r_bye = await mcp.call_tool("ws_recv", {"ws_id": peer_id, "timeout_seconds": 0.5})
+            d_bye: dict[str, Any] = r_bye.structured_content  # type: ignore[assignment]
+            bye_texts.extend(m["data"] for m in d_bye["messages"])
+            bye_meta = d_bye
+            if d_bye["closed"]:
+                break
+        assert bye_texts == ["bye-msg"]
+        assert bye_meta["closed"] is True
+        assert bye_meta["close_code"] == 4001
+        assert bye_meta["close_reason"] == "session expired by peer"
 
         with pytest.raises(ToolError) as send_closed_err:
             await mcp.call_tool("ws_send", {"ws_id": peer_id, "message": "too-late"})
