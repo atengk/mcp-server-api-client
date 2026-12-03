@@ -1,0 +1,220 @@
+# ==============================================================================
+# 工作流：Python 持续集成与质量守门流水线 (Python CI)
+# 适用场景：mcp-server-api-client 的 PR 质量门禁、代码规范扫描与分层兼容性测试
+# 架构规范：参考 oss-template 标准二元模型（Dual-Workflow Standard）并适配 uv 工具链
+# 核心特性：
+#   - PR 标题语义化校验 (Conventional Commits)
+#   - 动态路径短路网关 (dorny/paths-filter)：文档改动极速短路放行，节约算力
+#   - 静态校验：ShellCheck 脚本语法/钩子校验 + Ruff 代码规范与格式化扫描
+#   - 极速 Python 工具链：基于 astral-sh/setup-uv 的缓存加速与 uv.lock 确定性依赖
+#   - 分层兼容性测试矩阵 (pytest)：PR 阶段仅测 3.12 快速反馈，主干推送全量验证 3.11~3.13
+#   - 终审门禁看板 (All Checks Passed)：统一盖戳并直出 GitHub Step Summary 结构化报表
+# ==============================================================================
+
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+    types: [opened, edited, synchronize, reopened]
+
+# 动态并发控制：PR 提交自动取消陈旧构建以节约算力；主干提交排队顺序执行保历史完整
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ----------------------------------------------------------------------------
+  # Job 1: PR 标题规范校验 (仅在 PR 触发时执行)
+  # ----------------------------------------------------------------------------
+  validate-pr-title:
+    name: 校验 PR 标题规范
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    steps:
+      - name: 校验 PR 标题符合 Conventional Commits
+        uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          types: |
+            feat
+            fix
+            docs
+            style
+            refactor
+            perf
+            test
+            build
+            ci
+            chore
+            revert
+
+  # ----------------------------------------------------------------------------
+  # Job 2: 动态探测变更路径 (短路直通网关)
+  # ----------------------------------------------------------------------------
+  detect-changes:
+    name: 探测变更路径
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      code_changed: ${{ steps.filter.outputs.code }}
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 分析改动文件类型
+        uses: dorny/paths-filter@v4
+        id: filter
+        with:
+          filters: |
+            code:
+              - '!(*.md|docs/**|.gitignore|.editorconfig|LICENSE)'
+
+  # ----------------------------------------------------------------------------
+  # Job 3: 脚本与代码风格规范静态分析 (ShellCheck & Ruff)
+  # ----------------------------------------------------------------------------
+  lint:
+    name: 代码规范与静态扫描 (Ruff & ShellCheck)
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.code_changed != 'false'
+    timeout-minutes: 10
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 静态校验工程脚本与 Git 钩子语法与规范 (Bash Syntax & ShellCheck)
+        run: |
+          if ls scripts/*.sh >/dev/null 2>&1; then
+            bash -n scripts/*.sh
+            shellcheck --severity=warning scripts/*.sh
+          fi
+          if [ -d .githooks ]; then
+            HOOK_FILES=$(grep -l '^#!' .githooks/* 2>/dev/null || true)
+            if [ -n "$HOOK_FILES" ]; then
+              echo "$HOOK_FILES" | xargs -r bash -n
+              echo "$HOOK_FILES" | xargs -r shellcheck --severity=warning
+            fi
+          fi
+
+      - name: 安装 uv 并配置 Python 环境
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: '3.12'
+
+      - name: 安装校验依赖 (锁定 uv.lock)
+        run: uv sync --frozen --all-extras --dev
+
+      - name: 代码风格与语法检查 (Ruff Linter & Formatter)
+        run: |
+          uv run --no-sync ruff check .
+          uv run --no-sync ruff format --check .
+
+  # ----------------------------------------------------------------------------
+  # Job 4: 跨版本兼容性单元测试分层矩阵 (pytest + uv)
+  # ----------------------------------------------------------------------------
+  test:
+    name: 自动化测试 (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    needs: [detect-changes]
+    if: needs.detect-changes.outputs.code_changed != 'false'
+    timeout-minutes: 15
+    strategy:
+      fail-fast: ${{ github.event_name == 'pull_request' }}
+      matrix:
+        # 分层矩阵策略：PR 阶段仅测主力 3.12 极速反馈；主干推送执行全量跨版本兼容性矩阵验证
+        python-version: ${{ github.event_name == 'pull_request' && fromJSON('["3.12"]') || fromJSON('["3.11", "3.12", "3.13"]') }}
+
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v7
+
+      - name: 安装 uv 并配置指定 Python 环境
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      - name: 安装项目与全量开发依赖
+        run: uv sync --frozen --all-extras --dev
+
+      - name: 运行单元测试并统计覆盖率
+        run: |
+          if find tests -name "test_*.py" -o -name "*_test.py" 2>/dev/null | grep -q .; then
+            uv run --no-sync pytest --cov=mcp_server_api_client
+          else
+            echo "暂未发现测试用例文件，跳过 pytest 执行。"
+          fi
+
+  # ----------------------------------------------------------------------------
+  # Job 5: 质量门禁终审盖戳 (分支保护规则唯一指定强绑门禁)
+  # ----------------------------------------------------------------------------
+  all-checks-passed:
+    name: 质量门禁终审 (All Checks Passed)
+    runs-on: ubuntu-latest
+    needs: [detect-changes, validate-pr-title, lint, test]
+    if: always()
+    timeout-minutes: 5
+    steps:
+      - name: 汇总校验各任务执行结果
+        run: |
+          TITLE_RESULT="${{ needs.validate-pr-title.result }}"
+          DETECT_RESULT="${{ needs.detect-changes.result }}"
+          LINT_RESULT="${{ needs.lint.result }}"
+          TEST_RESULT="${{ needs.test.result }}"
+
+          echo "任务状态汇总: PR标题=[$TITLE_RESULT], 变更探测=[$DETECT_RESULT], 规范扫描=[$LINT_RESULT], 单测矩阵=[$TEST_RESULT]"
+
+          if [ "$TITLE_RESULT" = "failure" ] || [ "$TITLE_RESULT" = "cancelled" ]; then
+            echo "::error::PR 标题规范校验失败！请按照 Conventional Commits 规范修改 PR 标题。"
+            exit 1
+          fi
+
+          if [ "$DETECT_RESULT" = "failure" ] || [ "$DETECT_RESULT" = "cancelled" ]; then
+            echo "::error::变更路径探测任务异常中断！"
+            exit 1
+          fi
+
+          if [ "$LINT_RESULT" = "failure" ] || [ "$LINT_RESULT" = "cancelled" ]; then
+            echo "::error::代码规范与静态扫描失败！"
+            exit 1
+          fi
+
+          if [ "$TEST_RESULT" = "failure" ] || [ "$TEST_RESULT" = "cancelled" ]; then
+            echo "::error::pytest 兼容性单元测试失败！门禁熔断阻断。"
+            exit 1
+          fi
+
+          echo "✅ 全部必要质量门禁已全部通过！"
+
+      - name: 生成门禁看板摘要报告
+        if: always()
+        run: |
+          {
+            echo "## 🚦 Python CI 质量门禁终审报告"
+            echo ""
+            echo "| 检查项 | 判定状态 | 执行说明 |"
+            echo "| :--- | :---: | :--- |"
+            if [ "${{ github.event_name }}" = "pull_request" ]; then
+              echo "| **PR 标题规范校验** | ${{ needs.validate-pr-title.result == 'success' && '✅ 通过' || '❌ 失败' }} | Conventional Commits 语义化规范 |"
+            fi
+            echo "| **变更路径探测** | ${{ needs.detect-changes.result == 'success' && '✅ 通过' || '❌ 异常' }} | 区分文档短路与核心代码构建 |"
+            if [ "${{ needs.detect-changes.outputs.code_changed }}" = "false" ]; then
+              echo "| **代码规范与测试** | ⚡ 短路直通 | 仅涉及文档改动，自动跳过耗时测试并放行 |"
+            else
+              echo "| **Ruff & ShellCheck 扫描** | ${{ needs.lint.result == 'success' && '✅ 通过' || '❌ 失败' }} | 静态语法风格、代码格式化与脚本健全性校验 |"
+              echo "| **pytest 兼容性测试** | ${{ needs.test.result == 'success' && '✅ 通过' || '❌ 失败' }} | uv 驱动的分层跨版本兼容性矩阵验证 |"
+            fi
+            echo ""
+            echo "> 💡 **分支保护规则建议**：请在 GitHub 仓库设置中将 \`质量门禁终审 (All Checks Passed)\` 设为唯一 Required Status Check。"
+          } >> "$GITHUB_STEP_SUMMARY"
