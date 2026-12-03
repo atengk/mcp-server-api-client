@@ -15,6 +15,7 @@ from typing import Any
 
 import anyio
 from mcp.server.mcpserver import MCPServer
+from mcp.types import CallToolResult
 from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
@@ -24,7 +25,7 @@ from mcp_server_api_client import __version__
 from mcp_server_api_client.config import LOGGER_NAME, ServerConfig
 from mcp_server_api_client.errors import ApiClientError, ErrorCode, wrap_tool_errors
 from mcp_server_api_client.http_client import execute_http_request
-from mcp_server_api_client.schemas import HttpRequestSpec, HttpResponseResult
+from mcp_server_api_client.schemas import FilesMapping, HttpRequestSpec
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -164,35 +165,41 @@ def create_mcp_server(
         json: Any = None,
         data: dict[str, Any] | None = None,
         content: str | None = None,
+        files: FilesMapping | None = None,
         cookies: dict[str, str] | None = None,
         verify_ssl: bool = True,
         follow_redirects: bool = True,
         timeout_seconds: float = 30.0,
         proxy: str | None = None,
         max_body_chars: int | None = None,
-    ) -> HttpResponseResult:
-        """向任意 HTTP/HTTPS 或 GraphQL 端点发起请求并原样回显响应详情。
+        extract_path: str | None = None,
+        save_to_path: str | None = None,
+    ) -> CallToolResult:
+        """向任意 HTTP/HTTPS 或 GraphQL 端点发起请求，支持媒体内联、JSONPath 提取与文件上传落盘。
 
         Args:
             url: 目标 HTTP/HTTPS 完整地址（放行 localhost 与内网地址）。
             method: HTTP 方法（GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS 等），默认 GET。
             params: 可选 URL 查询参数键值对。
             headers: 可选请求头键值对（遵循 ADR-0001 原样透明回显）。
-            json: 可选 JSON 请求体，与 data/content 互斥。
-            data: 可选表单字典请求体，与 json/content 互斥。
-            content: 可选原始文本请求体，与 json/data 互斥。
+            json: 可选 JSON 请求体，与 data/content/files 互斥。
+            data: 可选表单字典请求体，允许与 files 共存。
+            content: 可选原始文本请求体，与 json/data/files 互斥。
+            files: 可选 Multipart 上传文件映射（本地路径、路径列表或描述符对象）。
             cookies: 可选单次附加 Cookie 键值对（不随跨域重定向透传）。
             verify_ssl: 是否校验服务端 TLS 证书，默认 True；自签环境可传 False。
             follow_redirects: 是否自动跟随 3xx 重定向，默认 True。
             timeout_seconds: 请求超时秒数，默认 30.0。
             proxy: 可选 HTTP/HTTPS 代理 URL。
             max_body_chars: 可选文本响应预览截断上限，超出自动落盘。
+            extract_path: 可选轻量 JSONPath 表达式，在响应截断前提取局部字段。
+            save_to_path: 可选响应落盘路径（支持文件路径或目录自动推断文件名）。
 
         Returns:
-            包含状态码、生效请求头、响应头、耗时、重定向结果与正文的响应模型。
+            包含结构化响应元信息（及 <=5MB 光栅图片时的 ImageContent）的 CallToolResult。
 
         Raises:
-            ToolError: 当参数校验失败 (`[INVALID_PARAMS]`)、TLS 校验失败 (`[TLS_ERROR]`)、
+            ToolError: 当参数校验/文件读取失败 (`[INVALID_PARAMS]`)、TLS 校验失败 (`[TLS_ERROR]`)、
                 超时 (`[TIMEOUT]`) 或网络不可达 (`[CONNECTION_ERROR]`) 时抛出。
         """
         try:
@@ -204,17 +211,21 @@ def create_mcp_server(
                 json_body=json,
                 data=data,
                 content=content,
+                files=files,
                 cookies=cookies,
                 verify_ssl=verify_ssl,
                 follow_redirects=follow_redirects,
                 timeout_seconds=timeout_seconds,
                 proxy=proxy,
                 max_body_chars=max_body_chars,
+                extract_path=extract_path,
+                save_to_path=save_to_path,
             )
         except ValidationError as exc:
             raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
 
-        return await execute_http_request(config=active_config, spec=spec)
+        outcome = await execute_http_request(config=active_config, spec=spec)
+        return outcome.to_call_tool_result()
 
     return mcp
 

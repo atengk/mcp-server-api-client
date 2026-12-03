@@ -12,7 +12,37 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-BodyType = Literal["empty", "text", "json", "binary"]
+from mcp_server_api_client.jsonpath import parse_jsonpath
+
+BodyType = Literal["empty", "text", "json", "binary", "image"]
+
+
+class FileUploadSpec(BaseModel):
+    """Multipart 单文件上传描述符模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    path: str = Field(description="本地待上传文件的路径")
+    filename: str | None = Field(
+        default=None,
+        description="可选覆盖上传表单中的文件名，默认取本地文件名",
+    )
+    content_type: str | None = Field(
+        default=None,
+        description="可选覆盖上传部分的 Content-Type，默认按扩展名推断",
+    )
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("上传文件路径不能为空")
+        return cleaned
+
+
+FileInputItem = str | FileUploadSpec
+FilesMapping = dict[str, FileInputItem | list[FileInputItem]]
 
 
 class HttpRequestSpec(BaseModel):
@@ -27,12 +57,24 @@ class HttpRequestSpec(BaseModel):
     json_body: Any = Field(default=None, description="JSON 请求体内容")
     data: dict[str, Any] | None = Field(default=None, description="表单字段字典")
     content: str | None = Field(default=None, description="原始文本请求体")
+    files: FilesMapping | None = Field(
+        default=None,
+        description="Multipart 上传文件映射，支持路径字符串、列表或描述符对象",
+    )
     cookies: dict[str, str] | None = Field(default=None, description="单次附加 Cookie 键值对")
     verify_ssl: bool = Field(default=True, description="是否校验服务端 TLS 证书")
     follow_redirects: bool = Field(default=True, description="是否自动跟随 3xx 重定向")
     timeout_seconds: float = Field(default=30.0, description="连接与读取超时秒数")
     proxy: str | None = Field(default=None, description="可选 HTTP/HTTPS 代理 URL")
     max_body_chars: int | None = Field(default=None, description="文本正文预览截断字符上限")
+    extract_path: str | None = Field(
+        default=None,
+        description="可选轻量 JSONPath 局部提取表达式（在截断前执行）",
+    )
+    save_to_path: str | None = Field(
+        default=None,
+        description="可选响应落盘路径（支持文件路径或目录路径）",
+    )
 
     @field_validator("method")
     @classmethod
@@ -80,20 +122,32 @@ class HttpRequestSpec(BaseModel):
             raise ValueError("max_body_chars 必须大于等于 1")
         return value
 
+    @field_validator("extract_path")
+    @classmethod
+    def _validate_extract_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parse_jsonpath(value)
+        return value.strip()
+
+    @field_validator("save_to_path")
+    @classmethod
+    def _validate_save_to_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("save_to_path 不能为空字符串")
+        return value
+
     @model_validator(mode="after")
     def _validate_payload_exclusivity(self) -> HttpRequestSpec:
-        provided = [
-            name
-            for name, val in (
-                ("json", self.json_body),
-                ("data", self.data),
-                ("content", self.content),
-            )
-            if val is not None
-        ]
-        if len(provided) > 1:
-            joined = "、".join(provided)
-            raise ValueError(f"请求体参数互斥，不能同时传入 {joined}")
+        # 仅允许 files 与 data 共存（Multipart 附带表单字段）；其余组合互斥
+        if self.json_body is not None and any(
+            x is not None for x in (self.data, self.content, self.files)
+        ):
+            raise ValueError("请求体参数互斥：json 不能与 data、content 或 files 同时传入")
+        if self.content is not None and any(x is not None for x in (self.data, self.files)):
+            raise ValueError("请求体参数互斥：content 不能与 data 或 files 同时传入")
         return self
 
 
@@ -120,11 +174,11 @@ class HttpResponseResult(BaseModel):
         description="归一化后的响应 Content-Type 媒体类型（不含 charset 等参数）",
     )
     body_type: BodyType = Field(
-        description="响应载荷分类标识（empty / text / json / binary）",
+        description="响应载荷分类标识（empty / text / json / binary / image）",
     )
     body: Any = Field(
         default=None,
-        description="响应正文内容（json 类型为解析对象，text/截断为字符串，empty 为空字符串）",
+        description="响应正文内容（json 为对象，text/截断为串，empty 为空串，媒体为 None）",
     )
     truncated: bool = Field(
         default=False,
@@ -134,5 +188,5 @@ class HttpResponseResult(BaseModel):
     body_bytes: int = Field(default=0, description="原始响应体字节总长度")
     saved_to_path: str | None = Field(
         default=None,
-        description="超长文本或非文本响应自动落盘后的本地文件路径",
+        description="超长文本、二进制、大图片或显式 save_to_path 落盘后的文件路径",
     )

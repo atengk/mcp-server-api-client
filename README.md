@@ -183,7 +183,11 @@ uv run mcp-server-api-client \
 
 ### 7. 核心工具说明 (`http_request`)
 
-在需要零配置验证后端接口、调试 GraphQL 或排查请求头与 Cookie 传递链路时，可直接调用 `http_request` 工具（支持全 HTTP 方法、`params`、`headers`、`json`/`data`/`content`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds`、`proxy` 与 `max_body_chars`，超出 `max_body_chars` 的文本自动落盘至临时目录并返回 `saved_to_path`）：
+在需要零配置验证后端接口、调试 GraphQL、识别图形验证码、抽取大 JSON 局部字段或进行文件上传下载时，可直接调用 `http_request` 工具（支持全 HTTP 方法、`params`、`headers`、`json`/`data`/`content`、`files`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds`、`proxy`、`max_body_chars`、`extract_path` 与 `save_to_path`）：
+
+- **轻量 JSONPath 提取 (`extract_path`)**：在大 JSON 截断前执行提取（支持 `$`、`.`/`[]`、`[*]`、`[a:b]` 与 `..`）；
+- **光栅图多模态直出**：`<= 5MB` 光栅 `image/*` 且未传 `save_to_path` 时内联返回 `ImageContent`，超限自动落盘；`image/svg+xml` 返回文本源码；
+- **文件上传与下载落盘**：`files` 支持单路径、列表及 `{path, filename, content_type}` 对象并可与 `data` 共存；二进制、`attachment` 与超长文本自动落盘至临时目录，`save_to_path` 支持目录文件名推断与覆写。
 
 <!-- Tested-By: tests/test_http_request.py#test_http_request_executes_methods_payloads_and_unredacted_echo -->
 ```json
@@ -229,6 +233,84 @@ uv run mcp-server-api-client \
 }
 ```
 
+#### 文件上传、局部提取、图片识图与下载落盘示例
+
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_multipart_files_and_validation -->
+```json
+{
+  "method": "POST",
+  "url": "https://api.example.com/upload",
+  "data": { "bizType": "avatar-upload" },
+  "files": {
+    "avatar": {
+      "path": "/path/to/avatar.png",
+      "filename": "custom-avatar.png",
+      "content_type": "image/png"
+    }
+  }
+}
+```
+
+文件上传响应结构示例：
+
+```json
+{
+  "status_code": 200,
+  "body_type": "json",
+  "body": {
+    "fields": { "bizType": "avatar-upload" },
+    "files": [
+      {
+        "field": "avatar",
+        "filename": "custom-avatar.png",
+        "content_type": "image/png"
+      }
+    ]
+  }
+}
+```
+
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_extract_path_runs_before_truncation -->
+```json
+{
+  "method": "GET",
+  "url": "https://api.example.com/big-json",
+  "extract_path": "$.data.items[0:2].name"
+}
+```
+
+局部提取响应示例（在 `max_body_chars` 截断前完成抽取）：
+
+```json
+{
+  "status_code": 200,
+  "body_type": "json",
+  "body": ["item-0", "item-1"],
+  "truncated": false,
+  "saved_to_path": null
+}
+```
+
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_handles_raster_image_svg_and_oversized_image -->
+```json
+{
+  "method": "GET",
+  "url": "https://api.example.com/captcha.png"
+}
+```
+
+光栅图片内联响应示例（同时附带 `ImageContent` 内容块供多模态识图；若传入 `"save_to_path": "./downloads/"` 则直接落盘并返回 `saved_to_path`）：
+
+```json
+{
+  "status_code": 200,
+  "content_type": "image/png",
+  "body_type": "image",
+  "body": null,
+  "saved_to_path": null
+}
+```
+
 ---
 
 ## 🚀 版本发版与发布
@@ -268,13 +350,16 @@ uv run mcp-server-api-client \
 │       ├── doctor.py               # --check / --doctor 环境健康自检探针
 │       ├── errors.py               # 领域异常体系与 ToolError 语义转换
 │       ├── http_client.py          # 异步 HTTP/HTTPS 与 GraphQL 请求执行引擎
-│       ├── response_handler.py     # HTTP 响应分类、多值头映射与大文本自动落盘
+│       ├── jsonpath.py             # 零外部依赖轻量纯 Python JSONPath 提取器
+│       ├── response_handler.py     # HTTP 响应分类、ImageContent 封装与文件落盘
 │       ├── schemas.py              # 请求参数校验与响应输出 Pydantic v2 模型
 │       └── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
 ├── tests/
 │   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
 │   ├── test_errors.py              # 领域异常与 ToolError 转换测试
+│   ├── test_http_media_and_files.py # JSONPath、ImageContent、落盘与 Multipart 上传测试
 │   ├── test_http_request.py        # http_request 全链路、TLS、重定向与大文本落盘测试
+│   ├── test_jsonpath.py            # 轻量 JSONPath 解析与异常语法单元测试
 │   ├── test_remote_auth.py         # SSE / Streamable-HTTP Bearer 鉴权测试
 │   └── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置

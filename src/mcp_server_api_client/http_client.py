@@ -6,16 +6,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import mimetypes
 import ssl
 import time
+from pathlib import Path
 from typing import Any
 
 import httpx
 
 from mcp_server_api_client.config import ServerConfig
 from mcp_server_api_client.errors import ApiClientError, ErrorCode
-from mcp_server_api_client.response_handler import build_http_response_result
-from mcp_server_api_client.schemas import HttpRequestSpec, HttpResponseResult
+from mcp_server_api_client.response_handler import HttpResponseOutcome, build_http_response_result
+from mcp_server_api_client.schemas import FilesMapping, FileUploadSpec, HttpRequestSpec
 
 
 def _has_ssl_cause(exc: BaseException) -> bool:
@@ -63,25 +66,77 @@ def _merge_cookie_header(
     return merged
 
 
+def _normalize_file_entries(
+    files_mapping: FilesMapping | None,
+) -> list[tuple[str, Path, str, str]]:
+    if not files_mapping:
+        return []
+
+    entries: list[tuple[str, Path, str, str]] = []
+    for field_name, item_or_list in files_mapping.items():
+        items = item_or_list if isinstance(item_or_list, list) else [item_or_list]
+        for item in items:
+            if isinstance(item, str):
+                raw_path, custom_name, custom_ct = item, None, None
+            else:
+                assert isinstance(item, FileUploadSpec)
+                raw_path, custom_name, custom_ct = item.path, item.filename, item.content_type
+
+            file_path = Path(raw_path)
+            filename = custom_name if custom_name else file_path.name
+            content_type = (
+                custom_ct or mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            )
+            entries.append((field_name, file_path, filename, content_type))
+    return entries
+
+
+def _read_multipart_payload(
+    entries: list[tuple[str, Path, str, str]],
+) -> list[tuple[str, tuple[str, bytes, str]]]:
+    payload: list[tuple[str, tuple[str, bytes, str]]] = []
+    for field_name, file_path, filename, content_type in entries:
+        if not file_path.is_file():
+            raise ApiClientError(
+                ErrorCode.INVALID_PARAMS,
+                f"上传文件不存在或非普通文件: {file_path.as_posix()}",
+            )
+        try:
+            raw_bytes = file_path.read_bytes()
+        except OSError as exc:
+            raise ApiClientError(
+                ErrorCode.INVALID_PARAMS,
+                f"读取上传文件失败 ({file_path.as_posix()}): {exc}",
+            ) from exc
+        payload.append((field_name, (filename, raw_bytes, content_type)))
+    return payload
+
+
 async def execute_http_request(
     *,
     config: ServerConfig,
     spec: HttpRequestSpec,
-) -> HttpResponseResult:
-    """根据校验完成的请求规格执行异步 HTTP/HTTPS 调用并生成结构化响应。
+) -> HttpResponseOutcome:
+    """根据校验完成的请求规格执行异步 HTTP/HTTPS 调用并生成响应包装。
 
     Args:
         config: 当前服务端运行期配置（提供默认截断上限与临时落盘目录）。
         spec: 已校验的 HttpRequestSpec 请求规格模型。
 
     Returns:
-        包含状态码、透明回显头、重定向信息、正文或落盘路径的 HttpResponseResult。
+        包含状态码、透明回显头、重定向信息、正文、落盘路径及可选内联图片的响应包装。
 
     Raises:
-        ApiClientError: 参数非法或发生超时、TLS、连接故障时抛出。
+        ApiClientError: 参数非法、上传文件缺失或发生超时、TLS、连接故障时抛出。
     """
     effective_max_chars = (
         spec.max_body_chars if spec.max_body_chars is not None else config.max_body_chars
+    )
+
+    # 1. 前置校验并异步读取待上传本地文件，防止阻塞事件循环
+    file_entries = _normalize_file_entries(spec.files)
+    req_files = (
+        await asyncio.to_thread(_read_multipart_payload, file_entries) if file_entries else None
     )
 
     client_kwargs: dict[str, Any] = {
@@ -95,10 +150,10 @@ async def execute_http_request(
     req_headers = _merge_cookie_header(spec.headers, spec.cookies)
     req_content = spec.content.encode("utf-8") if spec.content is not None else None
 
+    # 2. 发起异步请求并将单次 cookies 保留在请求头中避免重定向泄露
     start = time.perf_counter()
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            # 将单次 cookies 转为请求级 Cookie 头，避免 DeprecationWarning 且不随重定向泄露
             response = await client.request(
                 method=spec.method,
                 url=spec.url,
@@ -106,6 +161,7 @@ async def execute_http_request(
                 headers=req_headers,
                 json=spec.json_body,
                 data=spec.data,
+                files=req_files,
                 content=req_content,
             )
     except httpx.HTTPError as exc:
@@ -119,4 +175,6 @@ async def execute_http_request(
         elapsed_ms=elapsed_ms,
         max_body_chars=effective_max_chars,
         temp_dir=config.temp_dir,
+        extract_path=spec.extract_path,
+        save_to_path=spec.save_to_path,
     )
