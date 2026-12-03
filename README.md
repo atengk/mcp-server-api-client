@@ -32,8 +32,8 @@
 `atengk-mcp-server-api-client` 是一款面向 AI Agent / LLM 的 Model Context Protocol (MCP) API 客户端服务端，基于 **Python 3.11+ + MCP Python SDK v2 (`MCPServer`) + `httpx` + Pydantic v2** 构建。
 
 ### 当前基线与演进规划
-- **当前基线（`v0.1.0` 运行底座）**：已完成标准化开源工程底座、CI/CD 质量门禁、提交/发版守卫、`ServerConfig` 运行时配置、`--check` 环境自检探针与远端 Bearer 鉴权支撑。
-- **核心能力规划（16 个正交工具）**：
+- **当前基线（`v0.1.0` 已落地全栈 16 工具）**：已完成标准化开源工程底座、CI/CD 质量门禁、提交/发版守卫、`ServerConfig` 运行时配置、`--check` 环境自检探针、`http_request`、命名 `ApiSession`、`sse_*` 流式工具及 `ws_*` 全双工 WebSocket 工具。
+- **核心能力矩阵（16 个正交工具）**：
   - **HTTP / HTTPS (`http_request`)**：基于 `httpx.AsyncClient` 的异步 HTTP/REST/GraphQL 请求执行、文件上传/落盘、光栅图 `ImageContent` 内联、轻量 JSONPath 提取与大文本自动截断落盘（遵循 ADR-0001 与 ADR-0002）；
   - **命名内存会话 (`session_*`)**：基于 `ApiSession` 维护隔离 `CookieJar`、基础地址、默认请求头与默认网络参数，并跨 HTTP/SSE/WebSocket 复用；
   - **SSE 流式响应 (`sse_*`)**：支持 `GET`/`POST` 单次聚合与后台 `SseSubscription` 环形缓冲游标增量读取；
@@ -469,6 +469,124 @@ uv run mcp-server-api-client \
 { "sse_id": "sse-a1b2c3d4e5f6", "closed": true, "found": true }
 ```
 
+### 10. WebSocket 全双工 (`ws_send_once` / `ws_connect` / `ws_send` / `ws_recv` / `ws_list` / `ws_close`)
+
+针对实时双工指令交互与持久化 WebSocket 通道调试场景，提供一次性短交互与受管 `WsConnection` 后台全双工连接池（统一支持 `params`、`headers`、`cookies`、`verify_ssl`、`proxy` 与挂载 `ApiSession` 的 `http(s)->ws(s)` 地址映射及匹配 `CookieJar` Cookies 注入）：
+
+- `ws_send_once`：建立连接、按 `format`（`text`/`json`/`hex`）发送单条帧、等待最多 `max_messages`（默认 `1`）条响应或 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `5.0`）后优雅断开；
+- `ws_connect`：支持全量握手上下文与代理/TLS 配置，验证 WebSocket 升级握手成功后分配 `ws_id` 并启动后台接收缓冲，`session_clear` 不中断已建立的长连接；
+- `ws_send` / `ws_recv`：`ws_send` 支持 `text`/`json`/`hex` 发送并刷新活跃时间；`ws_recv` 支持 `max_messages`（默认 `50`）、软等待 `timeout_seconds`（默认 `5.0`，`0` 为非阻塞排空）与 `since_seq` 历史回溯，超时返回 `timed_out=True` 而不抛错，对端关闭准确返回 `closed`、`close_code` 与 `close_reason`；
+- `ws_list` / `ws_close`：查看全双工连接与环形缓冲快照，或幂等关闭释放连接（服务端退出时自动回收全部长连接）。
+
+<!-- Tested-By: tests/test_ws.py#test_ws_send_once_formats_session_mapping_and_errors -->
+```json
+{
+  "url": "/ws/echo",
+  "session": "ws-sess",
+  "params": { "room": "alpha" },
+  "format": "hex",
+  "message": "de ad be ef",
+  "max_messages": 2
+}
+```
+
+`ws_send_once` 接收二进制帧自动编码为 Hex 的返回示例：
+
+<!-- Tested-By: tests/test_ws.py#test_ws_send_once_formats_session_mapping_and_errors -->
+```json
+{
+  "url": "ws://api.example.com/api/ws/echo?room=alpha",
+  "status_code": 101,
+  "sent_format": "hex",
+  "sent_bytes": 4,
+  "messages": [
+    {
+      "seq": 1,
+      "frame_type": "text",
+      "data": "{\"event\":\"handshake\"}",
+      "byte_length": 21
+    },
+    {
+      "seq": 2,
+      "frame_type": "binary",
+      "data": "deadbeef01",
+      "byte_length": 5
+    }
+  ],
+  "timed_out": false,
+  "closed": false
+}
+```
+
+长连接全双工与对端关闭状态示例（分别对应 `ws_connect` + `ws_send` + `ws_recv`、`ws_recv` 捕获对端关闭及 `ws_list` / `ws_close`）：
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "ws_id": "ws-a1b2c3d4e5f6",
+  "url": "ws://api.example.com/ws/burst?count=5",
+  "status_code": 101,
+  "session": null
+}
+```
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "ws_id": "ws-a1b2c3d4e5f6",
+  "sent_format": "json",
+  "sent_bytes": 11
+}
+```
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "ws_id": "ws-b2c3d4e5f6a7",
+  "messages": [
+    { "seq": 1, "frame_type": "text", "data": "bye-msg", "byte_length": 7 }
+  ],
+  "dropped_count": 0,
+  "timed_out": false,
+  "closed": true,
+  "close_code": 4001,
+  "close_reason": "session expired by peer",
+  "error": null
+}
+```
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "connections": [
+    {
+      "ws_id": "ws-b2c3d4e5f6a7",
+      "url": "ws://api.example.com/ws/close-info",
+      "session": null,
+      "closed": true,
+      "close_code": 4001,
+      "close_reason": "session expired by peer",
+      "error": null,
+      "buffered_count": 0,
+      "unread_count": 0,
+      "dropped_count": 0,
+      "last_seq": 1,
+      "idle_seconds": 0.08
+    }
+  ],
+  "total": 1
+}
+```
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "ws_id": "ws-b2c3d4e5f6a7",
+  "closed": true,
+  "found": true
+}
+```
+
 ---
 
 ## 🚀 版本发版与发布
@@ -514,7 +632,8 @@ uv run mcp-server-api-client \
 │       ├── schemas.py              # 请求参数校验、ApiSession 与流式响应 Pydantic v2 模型
 │       ├── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
 │       ├── session_store.py        # 命名 ApiSession 内存注册表、CookieJar 与路径拼接
-│       └── sse_client.py           # W3C SSE 流解析器、单次采集与 SseSubscription 缓冲池
+│       ├── sse_client.py           # W3C SSE 流解析器、单次采集与 SseSubscription 缓冲池
+│       └── ws_client.py            # WebSocket 短交互与 WsConnection 全双工连接池
 ├── tests/
 │   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
 │   ├── test_errors.py              # 领域异常与 ToolError 转换测试
@@ -525,7 +644,8 @@ uv run mcp-server-api-client \
 │   ├── test_ring_buffer.py         # 有界环形缓冲序号、溢出计数与软等待单元测试
 │   ├── test_sessions.py            # ApiSession 增量维护与 http_request 跨请求复用测试
 │   ├── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
-│   └── test_sse.py                 # sse_request 与 SseSubscription 缓冲池端到端测试
+│   ├── test_sse.py                 # sse_request 与 SseSubscription 缓冲池端到端测试
+│   └── test_ws.py                  # ws_send_once 与 WsConnection 连接池端到端测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置
 ├── .dockerignore                   # Docker 构建上下文忽略配置
 ├── .editorconfig                   # 跨编辑器编码与缩进规范

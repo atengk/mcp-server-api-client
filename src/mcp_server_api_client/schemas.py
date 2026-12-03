@@ -15,6 +15,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from mcp_server_api_client.jsonpath import parse_jsonpath
 
 BodyType = Literal["empty", "text", "json", "binary", "image"]
+WsPayloadFormat = Literal["text", "json", "hex"]
+WsFrameType = Literal["text", "binary"]
 
 
 def validate_http_url(value: str, *, allow_empty: bool = False) -> str | None:
@@ -178,38 +180,25 @@ FileInputItem = str | FileUploadSpec
 FilesMapping = dict[str, FileInputItem | list[FileInputItem]]
 
 
-class BaseHttpTargetSpec(BaseModel):
-    """HTTP 与 SSE 请求模型共享的目标地址、方法、载荷及会话上下文校验基类。"""
+class BaseNetworkTargetSpec(BaseModel):
+    """HTTP、SSE 与 WebSocket 跨协议共享的目标网络参数与会话上下文校验基类。"""
 
     model_config = ConfigDict(frozen=True)
 
     url: str = Field(description="目标完整 URL 或挂载 ApiSession 时的相对路径")
-    method: str = Field(default="GET", description="归一化后的 HTTP 方法名称")
     params: dict[str, Any] | None = Field(default=None, description="URL 查询参数映射")
     headers: dict[str, str] | None = Field(default=None, description="请求头键值对映射")
-    json_body: Any = Field(default=None, description="JSON 请求体内容")
-    data: dict[str, Any] | None = Field(default=None, description="表单字段字典")
-    content: str | None = Field(default=None, description="原始文本请求体")
     cookies: dict[str, str] | None = Field(default=None, description="单次附加 Cookie 键值对")
     verify_ssl: bool | None = Field(
         default=None,
         description="是否校验服务端 TLS 证书（未传时继承 ApiSession 或默认 True）",
     )
-    follow_redirects: bool | None = Field(
-        default=None,
-        description="是否自动跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）",
-    )
     timeout_seconds: float | None = Field(
         default=None,
-        description="连接与握手/读取超时秒数（未传时继承 ApiSession 或默认 30.0）",
+        description="建连与握手/读取超时秒数（未传时继承 ApiSession 或工具默认值）",
     )
-    proxy: str | None = Field(default=None, description="可选 HTTP/HTTPS 代理 URL")
+    proxy: str | None = Field(default=None, description="可选 HTTP/HTTPS 代理 URL（空串强制直连）")
     session: str | None = Field(default=None, description="可选挂载的 ApiSession 名称")
-
-    @field_validator("method")
-    @classmethod
-    def _validate_method(cls, value: str) -> str:
-        return validate_http_method(value)
 
     @field_validator("session")
     @classmethod
@@ -227,6 +216,24 @@ class BaseHttpTargetSpec(BaseModel):
     @classmethod
     def _validate_timeout(cls, value: float | None) -> float | None:
         return validate_positive_timeout(value)
+
+
+class BaseHttpTargetSpec(BaseNetworkTargetSpec):
+    """HTTP 与 SSE 请求模型共享的方法、载荷及重定向校验基类。"""
+
+    method: str = Field(default="GET", description="归一化后的 HTTP 方法名称")
+    json_body: Any = Field(default=None, description="JSON 请求体内容")
+    data: dict[str, Any] | None = Field(default=None, description="表单字段字典")
+    content: str | None = Field(default=None, description="原始文本请求体")
+    follow_redirects: bool | None = Field(
+        default=None,
+        description="是否自动跟随 3xx 重定向（未传时继承 ApiSession 或默认 True）",
+    )
+
+    @field_validator("method")
+    @classmethod
+    def _validate_method(cls, value: str) -> str:
+        return validate_http_method(value)
 
     def _payload_files(self) -> FilesMapping | None:
         return None
@@ -569,3 +576,168 @@ class SseCloseResult(BaseModel):
     sse_id: str = Field(description="目标 SseSubscription 标识")
     closed: bool = Field(description="本次调用是否实际关闭并移除了订阅")
     found: bool = Field(description="关闭前订阅是否存在")
+
+
+def validate_ws_target(url: str, *, session: str | None) -> str:
+    """校验 WebSocket 请求的目标 URL 或相对路径。
+
+    Args:
+        url: 目标 WebSocket URL 或挂载 ApiSession 时的相对路径。
+        session: 可选 ApiSession 名称。
+
+    Returns:
+        去除首尾空白后的目标字符串。
+
+    Raises:
+        ValueError: URL 为空、无会话时非 ws(s):// 或含非法协议头时抛出。
+    """
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("WebSocket URL 不能为空")
+    parsed = urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if session is None:
+        if scheme not in ("ws", "wss") or not parsed.netloc:
+            raise ValueError(f"无会话模式下仅支持有效的 ws:// 或 wss:// URL，当前值: {url!r}")
+    elif scheme and (scheme not in ("ws", "wss", "http", "https") or not parsed.netloc):
+        raise ValueError(f"WebSocket URL 协议无效: {url!r}")
+    return cleaned
+
+
+class WsBaseTargetSpec(BaseNetworkTargetSpec):
+    """WebSocket 单次短交互与后台 WsConnection 建连共享的参数校验模型。"""
+
+    @model_validator(mode="after")
+    def _validate_url(self) -> WsBaseTargetSpec:
+        validate_ws_target(self.url, session=self.session)
+        return self
+
+
+class WsSendOnceSpec(WsBaseTargetSpec):
+    """ws_send_once 一次性短交互请求规格模型。"""
+
+    message: Any = Field(description="待发送消息（依据 format 解释为文本、JSON 对象或 Hex 字节串）")
+    format: WsPayloadFormat = Field(default="text", description="发送帧载荷格式：text、json 或 hex")
+    max_messages: int = Field(default=1, ge=1, description="断开前最多接收的响应消息条数")
+
+
+class WsMessageItem(BaseModel):
+    """单条解析后的 WebSocket 接收消息结构模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    seq: int = Field(description="单调递增消息序号（从 1 开始）")
+    frame_type: WsFrameType = Field(description="接收帧类型：text 或 binary")
+    data: str = Field(description="文本帧原始字符串或二进制帧的小写 Hex 编码字符串")
+    byte_length: int = Field(description="接收帧原始字节长度")
+
+
+class WsSendOnceResult(BaseModel):
+    """ws_send_once 一次性 WebSocket 交互返回的结构化结果模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    url: str = Field(description="实际连接的 WebSocket URL")
+    status_code: int | None = Field(default=None, description="握手升级 HTTP 状态码（通常为 101）")
+    headers: dict[str, str | list[str]] = Field(
+        default_factory=dict,
+        description="握手响应头原样透明回显",
+    )
+    sent_format: WsPayloadFormat = Field(description="本次发送使用的格式（text/json/hex）")
+    sent_bytes: int = Field(description="发送帧的有效字节数")
+    messages: list[WsMessageItem] = Field(
+        default_factory=list,
+        description="断连前采集到的响应消息列表",
+    )
+    timed_out: bool = Field(
+        default=False,
+        description="未收满 max_messages 前是否触发等待超时",
+    )
+    closed: bool = Field(default=False, description="接收期间对端是否主动关闭了连接")
+    close_code: int | None = Field(default=None, description="对端主动关闭时的 RFC 6455 状态码")
+    close_reason: str | None = Field(default=None, description="对端主动关闭时的原因说明")
+    elapsed_ms: float = Field(description="本次连接收发总耗时（毫秒）")
+
+
+class WsConnectResult(BaseModel):
+    """ws_connect 握手成功创建的后台 WsConnection 描述模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    ws_id: str = Field(description="WsConnection 全局唯一标识符")
+    url: str = Field(description="握手建连的目标 WebSocket URL")
+    status_code: int | None = Field(default=None, description="握手升级 HTTP 状态码")
+    headers: dict[str, str | list[str]] = Field(
+        default_factory=dict,
+        description="握手响应头透明回显",
+    )
+    session: str | None = Field(default=None, description="关联的 ApiSession 名称")
+
+
+class WsSendResult(BaseModel):
+    """ws_send 发送消息后的确认结果模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    ws_id: str = Field(description="目标 WsConnection 标识")
+    sent_format: WsPayloadFormat = Field(description="本次发送使用的格式（text/json/hex）")
+    sent_bytes: int = Field(description="发送帧的有效字节长度")
+
+
+class WsRecvResult(BaseModel):
+    """ws_recv 从环形缓冲读取到的消息批次与连接状态模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    ws_id: str = Field(description="目标 WsConnection 标识")
+    messages: list[WsMessageItem] = Field(
+        default_factory=list,
+        description="本次读取到的 WebSocket 消息列表",
+    )
+    dropped_count: int = Field(default=0, description="因环形缓冲淘汰而错过的消息条数")
+    timed_out: bool = Field(default=False, description="软等待期间是否因未到新消息而超时")
+    closed: bool = Field(default=False, description="底层 WebSocket 连接是否已关闭")
+    close_code: int | None = Field(default=None, description="连接关闭时的 RFC 6455 状态码")
+    close_reason: str | None = Field(default=None, description="连接关闭原因说明")
+    error: str | None = Field(default=None, description="异常断开时的诊断信息")
+
+
+class WsConnectionSummary(BaseModel):
+    """ws_list 返回的单条 WsConnection 概览信息。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    ws_id: str = Field(description="WsConnection 唯一标识")
+    url: str = Field(description="连接目标 WebSocket URL")
+    session: str | None = Field(default=None, description="关联的 ApiSession 名称")
+    closed: bool = Field(description="连接是否已关闭")
+    close_code: int | None = Field(default=None, description="关闭状态码")
+    close_reason: str | None = Field(default=None, description="关闭原因说明")
+    error: str | None = Field(default=None, description="异常断开诊断描述")
+    buffered_count: int = Field(description="当前环形缓冲内保留消息数")
+    unread_count: int = Field(description="内置游标之后待消费消息数")
+    dropped_count: int = Field(description="该连接累计发生环形淘汰的消息总数")
+    last_seq: int = Field(description="最新接收到的消息序号")
+    idle_seconds: float = Field(description="距最近一次收发或读取的空闲秒数")
+
+
+class WsListResult(BaseModel):
+    """ws_list 返回的连接池快照模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    connections: list[WsConnectionSummary] = Field(
+        default_factory=list,
+        description="活跃或尚未关闭清理的 WsConnection 概览列表",
+    )
+    total: int = Field(description="连接总数")
+
+
+class WsCloseResult(BaseModel):
+    """ws_close 返回的幂等关闭结果模型。"""
+
+    model_config = ConfigDict(frozen=True)
+
+    ws_id: str = Field(description="目标 WsConnection 标识")
+    closed: bool = Field(description="本次调用是否实际关闭并移除了连接")
+    found: bool = Field(description="关闭前连接是否存在")

@@ -39,9 +39,19 @@ from mcp_server_api_client.schemas import (
     SseReadEventsResult,
     SseRequestResult,
     SseRequestSpec,
+    WsBaseTargetSpec,
+    WsCloseResult,
+    WsConnectResult,
+    WsListResult,
+    WsPayloadFormat,
+    WsRecvResult,
+    WsSendOnceResult,
+    WsSendOnceSpec,
+    WsSendResult,
 )
 from mcp_server_api_client.session_store import SessionStore
 from mcp_server_api_client.sse_client import SseSubscriptionPool, execute_sse_request
+from mcp_server_api_client.ws_client import WsConnectionPool, execute_ws_send_once
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -515,6 +525,194 @@ def _register_sse_tools(
         return await sse_pool.close_subscription(sse_id)
 
 
+def _register_ws_tools(
+    mcp: MCPServer,
+    session_store: SessionStore,
+    ws_pool: WsConnectionPool,
+) -> None:
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_send_once(
+        url: str,
+        message: Any,
+        format: WsPayloadFormat = "text",
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        verify_ssl: bool | None = None,
+        timeout_seconds: float | None = None,
+        max_messages: int = 1,
+        proxy: str | None = None,
+        session: str | None = None,
+    ) -> WsSendOnceResult:
+        """发起一次性 WebSocket 交互：建连、发送单条消息并读取最多 max_messages 条回复后断开。
+
+        Args:
+            url: 目标 ws(s):// URL 或挂载 ApiSession 时的相对路径。
+            message: 待发送载荷（文本、JSON 对象或 Hex 字节串）。
+            format: 发送载荷格式（text、json 或 hex），默认 text。
+            params: 可选 URL 查询参数映射。
+            headers: 可选握手请求头映射（挂载 ApiSession 时按大小写无关浅合并）。
+            cookies: 可选单次临时 Cookie 映射。
+            verify_ssl: 是否校验 wss:// TLS 证书（未传时继承 ApiSession 或默认 True）。
+            timeout_seconds: 建连与收发等待总超时秒数（未传时继承 ApiSession 或默认 5.0）。
+            max_messages: 优雅断开前最多接收的消息条数，默认 1。
+            proxy: 可选 HTTP/HTTPS 代理 URL。
+            session: 可选挂载的 ApiSession 名称（自动映射 http(s) 到 ws(s)）。
+
+        Returns:
+            包含接收消息列表、字节长度与关闭状态的 WsSendOnceResult。
+
+        Raises:
+            ToolError: 参数非法 (`[INVALID_PARAMS]`)、会话缺失 (`[NOT_FOUND]`) 或
+                建连/握手异常 (`[CONNECTION_ERROR]`/`[TLS_ERROR]`/`[TIMEOUT]`) 时抛出。
+        """
+        try:
+            spec = WsSendOnceSpec(
+                url=url,
+                message=message,
+                format=format,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                timeout_seconds=timeout_seconds,
+                max_messages=max_messages,
+                proxy=proxy,
+                session=session,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await execute_ws_send_once(spec=spec, session_store=session_store)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_connect(
+        url: str,
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        verify_ssl: bool | None = None,
+        timeout_seconds: float | None = None,
+        proxy: str | None = None,
+        session: str | None = None,
+    ) -> WsConnectResult:
+        """建立受管后台 WsConnection 全双工长连接，握手成功后分配 ws_id。
+
+        Args:
+            url: 目标 ws(s):// URL 或挂载 ApiSession 时的相对路径。
+            params: 可选 URL 查询参数映射。
+            headers: 可选握手请求头映射（挂载 ApiSession 时按大小写无关浅合并）。
+            cookies: 可选单次临时 Cookie 映射。
+            verify_ssl: 是否校验 wss:// TLS 证书（未传时继承 ApiSession 或默认 True）。
+            timeout_seconds: 握手与写操作超时秒数（未传时继承 ApiSession 或默认 30.0）。
+            proxy: 可选 HTTP/HTTPS 代理 URL。
+            session: 可选挂载的 ApiSession 名称（自动映射 http(s) 到 ws(s)）。
+
+        Returns:
+            包含唯一 ws_id 与握手响应信息的 WsConnectResult。
+
+        Raises:
+            ToolError: 池超限 (`[POOL_LIMIT]`)、参数非法 (`[INVALID_PARAMS]`)、
+                会话缺失 (`[NOT_FOUND]`) 或握手失败
+                (`[CONNECTION_ERROR]`/`[TLS_ERROR]`/`[TIMEOUT]`)。
+        """
+        try:
+            spec = WsBaseTargetSpec(
+                url=url,
+                params=params,
+                headers=headers,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+                session=session,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await ws_pool.connect(spec)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_send(
+        ws_id: str,
+        message: Any,
+        format: WsPayloadFormat = "text",
+    ) -> WsSendResult:
+        """向受管后台 WsConnection 发送单条文本、JSON 或二进制 Hex 消息帧。
+
+        Args:
+            ws_id: 目标 WsConnection 唯一标识。
+            message: 待发送载荷（文本、JSON 对象或 Hex 字节串）。
+            format: 载荷格式（text、json 或 hex），默认 text。
+
+        Returns:
+            包含发送格式与有效字节长度的 WsSendResult。
+
+        Raises:
+            ToolError: 连接不存在 (`[NOT_FOUND]`)、参数/Hex 非法 (`[INVALID_PARAMS]`) 或
+                对端已断开/发送超时 (`[CONNECTION_ERROR]`/`[TIMEOUT]`)。
+        """
+        return await ws_pool.send_message(ws_id=ws_id, message=message, fmt=format)
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_recv(
+        ws_id: str,
+        max_messages: int = 50,
+        timeout_seconds: float = 5.0,
+        since_seq: int | None = None,
+    ) -> WsRecvResult:
+        """从 WsConnection 环形缓冲按游标增量读取或按 seq 回放接收到的消息帧。
+
+        Args:
+            ws_id: 目标 WsConnection 唯一标识。
+            max_messages: 单次最多返回消息条数，默认 50。
+            timeout_seconds: 缓冲为空时的软等待秒数，默认 5.0（传 0 立即非阻塞排空）。
+            since_seq: 可选起始回溯序号（不推进内置游标）；省略时推进内置游标。
+
+        Returns:
+            包含消息列表、溢出计数 dropped_count、超时与对端关闭状态码的 WsRecvResult。
+
+        Raises:
+            ToolError: 连接不存在 (`[NOT_FOUND]`) 或参数非法 (`[INVALID_PARAMS]`)。
+        """
+        return await ws_pool.recv_messages(
+            ws_id=ws_id,
+            max_messages=max_messages,
+            timeout_seconds=timeout_seconds,
+            since_seq=since_seq,
+        )
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_list() -> WsListResult:
+        """列出当前全部受管 WsConnection 连接概览及缓冲统计。
+
+        Returns:
+            包含 connections 列表与总数的 WsListResult。
+        """
+        return await ws_pool.list_connections()
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def ws_close(ws_id: str) -> WsCloseResult:
+        """幂等关闭指定 WsConnection 并释放底层连接与后台接收协程。
+
+        Args:
+            ws_id: 目标 WsConnection 唯一标识。
+
+        Returns:
+            包含 closed 与 found 布尔标识的关闭结果（不存在时返回 found=False）。
+
+        Raises:
+            ToolError: ws_id 为空时抛出 `[INVALID_PARAMS]`。
+        """
+        return await ws_pool.close_connection(ws_id)
+
+
 def create_mcp_server(
     name: str = SERVER_NAME,
     config: ServerConfig | None = None,
@@ -534,6 +732,8 @@ def create_mcp_server(
     active_lifecycle = lifecycle if lifecycle is not None else LifecycleManager()
     session_store = SessionStore()
     sse_pool = SseSubscriptionPool(config=active_config, session_store=session_store)
+    ws_pool = WsConnectionPool(config=active_config, session_store=session_store)
+    active_lifecycle.register(ws_pool.close_all)
     active_lifecycle.register(sse_pool.close_all)
     active_lifecycle.register(session_store.clear_all)
 
@@ -545,6 +745,7 @@ def create_mcp_server(
                 "lifecycle": active_lifecycle,
                 "session_store": session_store,
                 "sse_pool": sse_pool,
+                "ws_pool": ws_pool,
             }
         finally:
             await active_lifecycle.aclose()
@@ -558,6 +759,7 @@ def create_mcp_server(
     _register_http_tools(mcp, active_config, session_store)
     _register_session_tools(mcp, session_store)
     _register_sse_tools(mcp, session_store, sse_pool)
+    _register_ws_tools(mcp, session_store, ws_pool)
     return mcp
 
 

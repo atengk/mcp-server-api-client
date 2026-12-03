@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -18,10 +19,12 @@ from mcp_server_api_client.schemas import (
     ApiSessionSnapshot,
     ApiSessionSummary,
     BaseHttpTargetSpec,
+    BaseNetworkTargetSpec,
     SessionClearResult,
     SessionCookieItem,
     SessionListResult,
     SessionSetSpec,
+    WsBaseTargetSpec,
     validate_session_name,
 )
 
@@ -50,6 +53,7 @@ class ResolvedRequestContext:
     follow_redirects: bool
     timeout_seconds: float
     proxy: str | None
+    force_direct: bool = False
 
 
 def merge_headers_ci(
@@ -82,15 +86,21 @@ def merge_headers_ci(
     return merged
 
 
-def resolve_session_url(base_url: str | None, url: str) -> str:
+def resolve_session_url(
+    base_url: str | None,
+    url: str,
+    *,
+    allowed_schemes: tuple[str, ...] = ("http", "https"),
+) -> str:
     """将目标 URL 与 ApiSession 的 base_url 拼接（保留 base_url 路径前缀）。
 
     Args:
         base_url: 会话配置的基础 URL，允许为 None。
         url: 请求传入的完整 URL 或相对路径。
+        allowed_schemes: 完整 URL 允许的协议方案集合。
 
     Returns:
-        可直接发起 HTTP 请求的完整 URL。
+        拼接或校验后的完整 URL。
 
     Raises:
         ApiClientError: 相对路径缺乏 base_url 或协议非法时抛出 [INVALID_PARAMS]。
@@ -98,17 +108,18 @@ def resolve_session_url(base_url: str | None, url: str) -> str:
     cleaned = url.strip()
     parsed = urlparse(cleaned)
     if parsed.scheme:
-        if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        if parsed.scheme.lower() not in allowed_schemes or not parsed.netloc:
+            supported = " / ".join(f"{s}://" for s in allowed_schemes)
             raise ApiClientError(
                 ErrorCode.INVALID_PARAMS,
-                f"仅支持有效的 http:// 或 https:// URL，当前值: {url!r}",
+                f"仅支持有效的 {supported} URL，当前值: {url!r}",
             )
         return cleaned
 
     if base_url is None:
         raise ApiClientError(
             ErrorCode.INVALID_PARAMS,
-            f"ApiSession 未配置 base_url，必须传入完整 http(s):// URL，当前值: {url!r}",
+            f"ApiSession 未配置 base_url，必须传入完整协议 URL，当前值: {url!r}",
         )
 
     if not cleaned:
@@ -116,6 +127,32 @@ def resolve_session_url(base_url: str | None, url: str) -> str:
     if cleaned.startswith(("?", "#")):
         return f"{base_url.rstrip('/')}{cleaned}"
     return f"{base_url.rstrip('/')}/{cleaned.lstrip('/')}"
+
+
+def http_url_to_ws_url(url: str) -> str:
+    """将 http(s):// URL 等价转换为 ws(s)://，已为 ws(s):// 时原样返回。
+
+    Args:
+        url: 待转换的 HTTP/HTTPS 或 WebSocket URL。
+
+    Returns:
+        以 ws:// 或 wss:// 开头的完整 WebSocket URL。
+
+    Raises:
+        ApiClientError: 协议既非 http(s) 亦非 ws(s) 时抛出 `[INVALID_PARAMS]`。
+    """
+    parsed = urlparse(url.strip())
+    scheme = parsed.scheme.lower()
+    if scheme in ("ws", "wss"):
+        return url.strip()
+    if scheme == "http":
+        return parsed._replace(scheme="ws").geturl()
+    if scheme == "https":
+        return parsed._replace(scheme="wss").geturl()
+    raise ApiClientError(
+        ErrorCode.INVALID_PARAMS,
+        f"无法将非 http(s)/ws(s) 协议转换为 WebSocket URL: {url!r}",
+    )
 
 
 def _apply_cookie_updates(
@@ -276,6 +313,77 @@ class SessionStore:
         async with self._lock:
             self._sessions.clear()
 
+    async def _resolve_target_context(
+        self,
+        spec: BaseNetworkTargetSpec,
+        *,
+        direct_url_fn: Callable[[str], str],
+        session_url_fn: Callable[[str | None, str], str],
+        default_timeout_seconds: float,
+        follow_redirects: bool | None,
+    ) -> ResolvedRequestContext:
+        force_direct = spec.proxy == ""
+        explicit_proxy = None if force_direct else spec.proxy
+
+        if spec.session is None:
+            return ResolvedRequestContext(
+                url=direct_url_fn(spec.url),
+                headers=spec.headers,
+                cookie_jar=None,
+                initial_cookie_keys=frozenset(),
+                verify_ssl=True if spec.verify_ssl is None else spec.verify_ssl,
+                follow_redirects=(True if follow_redirects is None else follow_redirects),
+                timeout_seconds=(
+                    default_timeout_seconds
+                    if spec.timeout_seconds is None
+                    else spec.timeout_seconds
+                ),
+                proxy=explicit_proxy,
+                force_direct=force_direct,
+            )
+
+        async with self._lock:
+            state = self._sessions.get(spec.session)
+            if state is None:
+                raise ApiClientError(
+                    ErrorCode.NOT_FOUND,
+                    f"ApiSession {spec.session!r} 不存在",
+                )
+            resolved_url = session_url_fn(state.base_url, spec.url)
+            req_updates: dict[str, str | None] | None = (
+                dict(spec.headers) if spec.headers is not None else None
+            )
+            merged_headers = merge_headers_ci(state.headers, req_updates)
+            cloned_jar = httpx.Cookies()
+            initial_keys: set[tuple[str, str, str]] = set()
+            for cookie in state.cookie_jar.jar:
+                cloned_jar.jar.set_cookie(copy.copy(cookie))
+                initial_keys.add((cookie.domain, cookie.path, cookie.name))
+
+            if spec.proxy is None:
+                resolved_proxy = state.proxy
+            elif force_direct:
+                resolved_proxy = None
+            else:
+                resolved_proxy = spec.proxy
+
+            resolved_redirects = (
+                state.follow_redirects if follow_redirects is None else follow_redirects
+            )
+            return ResolvedRequestContext(
+                url=resolved_url,
+                headers=merged_headers if merged_headers else None,
+                cookie_jar=cloned_jar,
+                initial_cookie_keys=frozenset(initial_keys),
+                verify_ssl=(state.verify_ssl if spec.verify_ssl is None else spec.verify_ssl),
+                follow_redirects=resolved_redirects,
+                timeout_seconds=(
+                    state.timeout_seconds if spec.timeout_seconds is None else spec.timeout_seconds
+                ),
+                proxy=resolved_proxy,
+                force_direct=force_direct,
+            )
+
     async def resolve_http_context(
         self,
         spec: BaseHttpTargetSpec,
@@ -291,61 +399,46 @@ class SessionStore:
         Raises:
             ApiClientError: 会话不存在抛出 [NOT_FOUND]，缺少 base_url 抛出 [INVALID_PARAMS]。
         """
-        explicit_proxy = None if spec.proxy == "" else spec.proxy
+        return await self._resolve_target_context(
+            spec,
+            direct_url_fn=str.strip,
+            session_url_fn=resolve_session_url,
+            default_timeout_seconds=30.0,
+            follow_redirects=spec.follow_redirects,
+        )
 
-        if spec.session is None:
-            return ResolvedRequestContext(
-                url=spec.url.strip(),
-                headers=spec.headers,
-                cookie_jar=None,
-                initial_cookie_keys=frozenset(),
-                verify_ssl=True if spec.verify_ssl is None else spec.verify_ssl,
-                follow_redirects=(True if spec.follow_redirects is None else spec.follow_redirects),
-                timeout_seconds=(30.0 if spec.timeout_seconds is None else spec.timeout_seconds),
-                proxy=explicit_proxy,
-            )
+    async def resolve_ws_context(
+        self,
+        spec: WsBaseTargetSpec,
+        *,
+        default_timeout_seconds: float = 30.0,
+    ) -> ResolvedRequestContext:
+        """结合可选 ApiSession 解析 WebSocket 连接上下文，并自动完成 http(s) 到 ws(s) 映射。
 
-        async with self._lock:
-            state = self._sessions.get(spec.session)
-            if state is None:
-                raise ApiClientError(
-                    ErrorCode.NOT_FOUND,
-                    f"ApiSession {spec.session!r} 不存在",
+        Args:
+            spec: 已校验的 WebSocket 请求规格模型。
+            default_timeout_seconds: 无会话且未显式指定超时时的回落秒数。
+
+        Returns:
+            包含 ws(s) URL、请求头、隔离 CookieJar 克隆体及网络参数的 ResolvedRequestContext。
+
+        Raises:
+            ApiClientError: 会话缺失抛出 `[NOT_FOUND]`，
+                缺少基础地址或协议非法抛出 `[INVALID_PARAMS]`。
+        """
+        return await self._resolve_target_context(
+            spec,
+            direct_url_fn=http_url_to_ws_url,
+            session_url_fn=lambda base, rel: http_url_to_ws_url(
+                resolve_session_url(
+                    base,
+                    rel,
+                    allowed_schemes=("ws", "wss", "http", "https"),
                 )
-            resolved_url = resolve_session_url(state.base_url, spec.url)
-            req_updates: dict[str, str | None] | None = (
-                dict(spec.headers) if spec.headers is not None else None
-            )
-            merged_headers = merge_headers_ci(state.headers, req_updates)
-            cloned_jar = httpx.Cookies()
-            initial_keys: set[tuple[str, str, str]] = set()
-            for cookie in state.cookie_jar.jar:
-                cloned_jar.jar.set_cookie(copy.copy(cookie))
-                initial_keys.add((cookie.domain, cookie.path, cookie.name))
-
-            if spec.proxy is None:
-                resolved_proxy = state.proxy
-            elif spec.proxy == "":
-                resolved_proxy = None
-            else:
-                resolved_proxy = spec.proxy
-
-            return ResolvedRequestContext(
-                url=resolved_url,
-                headers=merged_headers if merged_headers else None,
-                cookie_jar=cloned_jar,
-                initial_cookie_keys=frozenset(initial_keys),
-                verify_ssl=(state.verify_ssl if spec.verify_ssl is None else spec.verify_ssl),
-                follow_redirects=(
-                    state.follow_redirects
-                    if spec.follow_redirects is None
-                    else spec.follow_redirects
-                ),
-                timeout_seconds=(
-                    state.timeout_seconds if spec.timeout_seconds is None else spec.timeout_seconds
-                ),
-                proxy=resolved_proxy,
-            )
+            ),
+            default_timeout_seconds=default_timeout_seconds,
+            follow_redirects=False,
+        )
 
     async def sync_response_cookies(
         self,

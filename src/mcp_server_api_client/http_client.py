@@ -22,7 +22,15 @@ from mcp_server_api_client.schemas import FilesMapping, FileUploadSpec, HttpRequ
 from mcp_server_api_client.session_store import ResolvedRequestContext, SessionStore
 
 
-def _has_ssl_cause(exc: BaseException) -> bool:
+def has_ssl_cause(exc: BaseException) -> bool:
+    """检查异常链（__cause__ / __context__）中是否包含 TLS/SSL 校验或握手错误。
+
+    Args:
+        exc: 待排查的异常对象。
+
+    Returns:
+        异常链中存在 ssl.SSLError 时返回 True，否则返回 False。
+    """
     seen: set[int] = set()
     stack: list[BaseException | None] = [exc]
     while stack:
@@ -48,7 +56,7 @@ def translate_httpx_error(exc: httpx.HTTPError, timeout_seconds: float) -> ApiCl
         携带对应 ErrorCode 与中文诊断描述的 ApiClientError。
     """
     detail = str(exc) or type(exc).__name__
-    if _has_ssl_cause(exc):
+    if has_ssl_cause(exc):
         return ApiClientError(ErrorCode.TLS_ERROR, f"TLS 证书校验或握手失败: {detail}")
     if isinstance(exc, httpx.TimeoutException):
         return ApiClientError(
@@ -91,12 +99,22 @@ def build_async_client_kwargs(
     }
     if ctx.proxy is not None:
         kwargs["proxy"] = ctx.proxy
+    if ctx.force_direct:
+        kwargs["trust_env"] = False
     if ctx.cookie_jar is not None:
         kwargs["cookies"] = ctx.cookie_jar
     return kwargs
 
 
-def _parse_cookie_pairs(raw_header: str) -> dict[str, str]:
+def parse_cookie_pairs(raw_header: str) -> dict[str, str]:
+    """解析 HTTP `Cookie` 请求头文本为键值映射。
+
+    Args:
+        raw_header: 形如 ``a=1; b=2`` 的 Cookie 头字符串。
+
+    Returns:
+        解析后的 Cookie 名称到值的映射字典。
+    """
     pairs: dict[str, str] = {}
     for segment in raw_header.split(";"):
         part = segment.strip()
@@ -105,6 +123,51 @@ def _parse_cookie_pairs(raw_header: str) -> dict[str, str]:
         name, value = part.split("=", 1)
         pairs[name.strip()] = value.strip()
     return pairs
+
+
+def merge_cookie_headers(
+    *,
+    headers: dict[str, str] | None,
+    cookie_jar: httpx.Cookies | None,
+    probe_url: str,
+    cookies: dict[str, str] | None,
+    force_cookie_header: bool = False,
+) -> dict[str, str] | None:
+    """合并会话默认请求头、匹配 CookieJar 的持久化 Cookie 与单次临时 Cookie。
+
+    Args:
+        headers: 会话或单次合并后的请求头映射。
+        cookie_jar: 可选会话持久化 CookieJar。
+        probe_url: 用于匹配域、路径与安全属性的 HTTP(S) URL。
+        cookies: 可选单次临时 Cookie 映射。
+        force_cookie_header: 为 True 时即使无临时 Cookie 也显式注入 Cookie 请求头。
+
+    Returns:
+        最终可发送的请求头字典；无任何生效头部时返回 None。
+    """
+    merged_headers = dict(headers) if headers is not None else {}
+    existing_cookie_key = next((k for k in merged_headers if k.lower() == "cookie"), None)
+    need_explicit_cookie = force_cookie_header or bool(cookies) or existing_cookie_key is not None
+    if not need_explicit_cookie:
+        return merged_headers if merged_headers else None
+
+    # 合并当前 URL 匹配的持久 Cookie 与单次临时值，防止覆写持久 Cookie 或污染 CookieJar
+    merged_cookies: dict[str, str] = {}
+    if cookie_jar is not None:
+        probe_req = httpx.Request("GET", probe_url)
+        cookie_jar.set_cookie_header(probe_req)
+        jar_cookie_header = probe_req.headers.get("cookie")
+        if jar_cookie_header:
+            merged_cookies.update(parse_cookie_pairs(jar_cookie_header))
+
+    if existing_cookie_key is not None:
+        merged_cookies.update(parse_cookie_pairs(merged_headers.pop(existing_cookie_key)))
+    if cookies:
+        merged_cookies.update(cookies)
+
+    if merged_cookies:
+        merged_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in merged_cookies.items())
+    return merged_headers if merged_headers else None
 
 
 def build_effective_headers(
@@ -117,7 +180,7 @@ def build_effective_headers(
     """合并会话默认头、CookieJar 与单次临时 Cookie，构造最终请求头。
 
     Args:
-        client: 目标 httpx.AsyncClient 实例，用于按需探测匹配的持久 Cookie。
+        client: 目标 httpx.AsyncClient 实例，用于按需构造带查询参数的探测 URL。
         ctx: 经 SessionStore 解析后的请求上下文。
         method: 归一化 HTTP 方法名。
         params: 可选 URL 查询参数映射。
@@ -126,28 +189,14 @@ def build_effective_headers(
     Returns:
         合并后的请求头字典；无任何生效头部时返回 None。
     """
-    headers = dict(ctx.headers) if ctx.headers is not None else {}
-    existing_cookie_key = next((k for k in headers if k.lower() == "cookie"), None)
-    has_manual_cookies = bool(cookies) or existing_cookie_key is not None
-    if not has_manual_cookies:
-        return headers if headers else None
-
-    # 合并当前 URL 匹配的持久 Cookie 与单次临时值，防止覆写持久 Cookie 或污染 CookieJar
-    merged_cookies: dict[str, str] = {}
-    if ctx.cookie_jar is not None:
-        probe_req = client.build_request(method, ctx.url, params=params)
-        jar_cookie_header = probe_req.headers.get("cookie")
-        if jar_cookie_header:
-            merged_cookies.update(_parse_cookie_pairs(jar_cookie_header))
-
-    if existing_cookie_key is not None:
-        merged_cookies.update(_parse_cookie_pairs(headers.pop(existing_cookie_key)))
-    if cookies:
-        merged_cookies.update(cookies)
-
-    if merged_cookies:
-        headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in merged_cookies.items())
-    return headers if headers else None
+    probe_url = str(client.build_request(method, ctx.url, params=params).url)
+    return merge_cookie_headers(
+        headers=ctx.headers,
+        cookie_jar=ctx.cookie_jar,
+        probe_url=probe_url,
+        cookies=cookies,
+        force_cookie_header=False,
+    )
 
 
 def _normalize_file_entries(
