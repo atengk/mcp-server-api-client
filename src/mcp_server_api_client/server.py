@@ -15,12 +15,16 @@ from typing import Any
 
 import anyio
 from mcp.server.mcpserver import MCPServer
+from pydantic import ValidationError
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcp_server_api_client import __version__
 from mcp_server_api_client.config import LOGGER_NAME, ServerConfig
+from mcp_server_api_client.errors import ApiClientError, ErrorCode, wrap_tool_errors
+from mcp_server_api_client.http_client import execute_http_request
+from mcp_server_api_client.schemas import HttpRequestSpec, HttpResponseResult
 
 logger = logging.getLogger(LOGGER_NAME)
 
@@ -143,12 +147,76 @@ def create_mcp_server(
         finally:
             await active_lifecycle.aclose()
 
-    return MCPServer(
+    mcp = MCPServer(
         name=name,
         instructions=SERVER_INSTRUCTIONS,
         version=__version__,
         lifespan=_lifespan,
     )
+
+    @mcp.tool()
+    @wrap_tool_errors
+    async def http_request(
+        url: str,
+        method: str = "GET",
+        params: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        json: Any = None,
+        data: dict[str, Any] | None = None,
+        content: str | None = None,
+        cookies: dict[str, str] | None = None,
+        verify_ssl: bool = True,
+        follow_redirects: bool = True,
+        timeout_seconds: float = 30.0,
+        proxy: str | None = None,
+        max_body_chars: int | None = None,
+    ) -> HttpResponseResult:
+        """向任意 HTTP/HTTPS 或 GraphQL 端点发起请求并原样回显响应详情。
+
+        Args:
+            url: 目标 HTTP/HTTPS 完整地址（放行 localhost 与内网地址）。
+            method: HTTP 方法（GET/POST/PUT/PATCH/DELETE/HEAD/OPTIONS 等），默认 GET。
+            params: 可选 URL 查询参数键值对。
+            headers: 可选请求头键值对（遵循 ADR-0001 原样透明回显）。
+            json: 可选 JSON 请求体，与 data/content 互斥。
+            data: 可选表单字典请求体，与 json/content 互斥。
+            content: 可选原始文本请求体，与 json/data 互斥。
+            cookies: 可选单次附加 Cookie 键值对（不随跨域重定向透传）。
+            verify_ssl: 是否校验服务端 TLS 证书，默认 True；自签环境可传 False。
+            follow_redirects: 是否自动跟随 3xx 重定向，默认 True。
+            timeout_seconds: 请求超时秒数，默认 30.0。
+            proxy: 可选 HTTP/HTTPS 代理 URL。
+            max_body_chars: 可选文本响应预览截断上限，超出自动落盘。
+
+        Returns:
+            包含状态码、生效请求头、响应头、耗时、重定向结果与正文的响应模型。
+
+        Raises:
+            ToolError: 当参数校验失败 (`[INVALID_PARAMS]`)、TLS 校验失败 (`[TLS_ERROR]`)、
+                超时 (`[TIMEOUT]`) 或网络不可达 (`[CONNECTION_ERROR]`) 时抛出。
+        """
+        try:
+            spec = HttpRequestSpec(
+                url=url,
+                method=method,
+                params=params,
+                headers=headers,
+                json_body=json,
+                data=data,
+                content=content,
+                cookies=cookies,
+                verify_ssl=verify_ssl,
+                follow_redirects=follow_redirects,
+                timeout_seconds=timeout_seconds,
+                proxy=proxy,
+                max_body_chars=max_body_chars,
+            )
+        except ValidationError as exc:
+            raise ApiClientError(ErrorCode.INVALID_PARAMS, str(exc)) from exc
+
+        return await execute_http_request(config=active_config, spec=spec)
+
+    return mcp
 
 
 def create_http_app(mcp: MCPServer, config: ServerConfig) -> Starlette:

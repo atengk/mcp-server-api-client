@@ -181,6 +181,54 @@ uv run mcp-server-api-client \
 | `[NOT_FOUND]` | 访问不存在的 `ApiSession`、`SseSubscription` 或 `WsConnection` |
 | `[POOL_LIMIT]` | 活跃 `SseSubscription` 或 `WsConnection` 数量达到连接池上限 |
 
+### 7. 核心工具说明 (`http_request`)
+
+在需要零配置验证后端接口、调试 GraphQL 或排查请求头与 Cookie 传递链路时，可直接调用 `http_request` 工具（支持全 HTTP 方法、`params`、`headers`、`json`/`data`/`content`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds`、`proxy` 与 `max_body_chars`，超出 `max_body_chars` 的文本自动落盘至临时目录并返回 `saved_to_path`）：
+
+<!-- Tested-By: tests/test_http_request.py#test_http_request_executes_methods_payloads_and_unredacted_echo -->
+```json
+{
+  "method": "POST",
+  "url": "https://api.example.com/graphql",
+  "headers": {
+    "Authorization": "Bearer YOUR_API_TOKEN"
+  },
+  "json": {
+    "query": "query { viewer { id } }",
+    "variables": { "id": 42 }
+  }
+}
+```
+
+典型返回结构（遵循 ADR-0001 原样透明回显，HTTP `4xx`/`5xx` 亦按正常响应返回）：
+
+<!-- Tested-By: tests/test_http_request.py#test_http_request_executes_methods_payloads_and_unredacted_echo -->
+```json
+{
+  "status_code": 200,
+  "reason_phrase": "OK",
+  "final_url": "https://api.example.com/graphql",
+  "redirect_count": 0,
+  "elapsed_ms": 12.4,
+  "request_headers": {
+    "authorization": "Bearer YOUR_API_TOKEN",
+    "content-type": "application/json"
+  },
+  "headers": {
+    "content-type": "application/json"
+  },
+  "content_type": "application/json",
+  "body_type": "json",
+  "body": {
+    "data": { "viewer": { "vars": { "id": 42 } } }
+  },
+  "truncated": false,
+  "body_chars": 34,
+  "body_bytes": 34,
+  "saved_to_path": null
+}
+```
+
 ---
 
 ## 🚀 版本发版与发布
@@ -219,10 +267,14 @@ uv run mcp-server-api-client \
 │       ├── config.py               # CLI 与 MCP_API_CLIENT_* 配置解析及 stderr 日志
 │       ├── doctor.py               # --check / --doctor 环境健康自检探针
 │       ├── errors.py               # 领域异常体系与 ToolError 语义转换
-│       └── server.py               # MCPServer 实例构造、生命周期管理与 Bearer 鉴权中间件
+│       ├── http_client.py          # 异步 HTTP/HTTPS 与 GraphQL 请求执行引擎
+│       ├── response_handler.py     # HTTP 响应分类、多值头映射与大文本自动落盘
+│       ├── schemas.py              # 请求参数校验与响应输出 Pydantic v2 模型
+│       └── server.py               # MCPServer 实例构造、工具注册与 Bearer 鉴权中间件
 ├── tests/
 │   ├── test_config_and_doctor.py   # 配置优先级、非回环告警与 --check 探针测试
 │   ├── test_errors.py              # 领域异常与 ToolError 转换测试
+│   ├── test_http_request.py        # http_request 全链路、TLS、重定向与大文本落盘测试
 │   ├── test_remote_auth.py         # SSE / Streamable-HTTP Bearer 鉴权测试
 │   └── test_smoke.py               # 基础包结构、生命周期清理与 CLI 冒烟测试
 ├── .cliff.toml                     # git-cliff 自动化变更日志配置
