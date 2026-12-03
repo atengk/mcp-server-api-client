@@ -48,30 +48,35 @@
 - **Python**：`>= 3.11`
 - **uv**：Python 包与虚拟环境管理工具
 
-### 2. 本地安装与校验
+### 2. 安装与运行（源码 / PyPI / Docker）
 
 ```bash
-# 1. 克隆仓库并激活本地提交规范钩子 (Conventional Commits 守门)
+# 方式 A：源码本地开发与校验
 git clone https://github.com/atengk/mcp-server-api-client.git
 cd mcp-server-api-client
 git config core.hooksPath .githooks
-
-# 2. 同步依赖与开发工具链
 uv sync --all-extras --dev
 
-# 3. 查看版本与命令行参数
+# 查看版本与参数帮助，运行规范与测试门禁
 uv run mcp-server-api-client --version
 uv run mcp-server-api-client --help
+uv run ruff check . && uv run ruff format --check . && uv run pytest
 
-# 4. 运行代码规范扫描、格式化检查与单元测试
-uv run ruff check .
-uv run ruff format --check .
-uv run pytest
+# 方式 B：PyPI 免安装或全局安装
+uvx --from atengk-mcp-server-api-client mcp-server-api-client --help
+pip install atengk-mcp-server-api-client
+
+# 方式 C：本地构建或拉取 GHCR 非 root 多架构 Docker 镜像运行
+docker pull ghcr.io/atengk/mcp-server-api-client:latest
+docker build -t mcp-server-api-client .
+docker run --rm -i mcp-server-api-client --check
+docker run -d --name mcp-api-client -p 8000:8000 mcp-server-api-client \
+  --transport streamable-http --host 0.0.0.0 --port 8000 --auth-token YOUR_API_TOKEN
 ```
 
-### 3. MCP 客户端接入示例
+### 3. MCP 客户端接入配置（`stdio` / `streamable-http` / `sse`）
 
-在支持 MCP 的客户端（如 Claude Desktop、Cursor、Antigravity 等）配置中添加本地源码启动项：
+#### 方式 A：本地 `stdio` 进程模式（Claude Desktop / Cursor / Antigravity）
 
 ```json
 {
@@ -84,6 +89,56 @@ uv run pytest
         "run",
         "mcp-server-api-client"
       ]
+    }
+  }
+}
+```
+
+若使用 Docker 容器以 `stdio` 模式隔离运行：
+
+```json
+{
+  "mcpServers": {
+    "api-client-docker": {
+      "command": "docker",
+      "args": [
+        "run",
+        "--rm",
+        "-i",
+        "mcp-server-api-client"
+      ]
+    }
+  }
+}
+```
+
+#### 方式 B：远端 `streamable-http` 模式（`/mcp`，推荐配合 `--auth-token`）
+
+```json
+{
+  "mcpServers": {
+    "api-client-remote": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8000/mcp",
+      "headers": {
+        "Authorization": "Bearer YOUR_API_TOKEN"
+      }
+    }
+  }
+}
+```
+
+#### 方式 C：远端兼容 `sse` 模式（`/sse`，配合 `--auth-token`）
+
+```json
+{
+  "mcpServers": {
+    "api-client-sse": {
+      "type": "sse",
+      "url": "http://127.0.0.1:8000/sse",
+      "headers": {
+        "Authorization": "Bearer YOUR_API_TOKEN"
+      }
     }
   }
 }
@@ -224,11 +279,11 @@ uv run mcp-server-api-client \
   "content_type": "application/json",
   "body_type": "json",
   "body": {
-    "data": { "viewer": { "vars": { "id": 42 } } }
+    "data": { "viewer": { "query": "query { viewer { id } }", "vars": { "id": 42 } } }
   },
   "truncated": false,
-  "body_chars": 34,
-  "body_bytes": 34,
+  "body_chars": 72,
+  "body_bytes": 72,
   "saved_to_path": null
 }
 ```
@@ -253,6 +308,7 @@ uv run mcp-server-api-client \
 
 文件上传响应结构示例：
 
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_multipart_files_and_validation -->
 ```json
 {
   "status_code": 200,
@@ -281,6 +337,7 @@ uv run mcp-server-api-client \
 
 局部提取响应示例（在 `max_body_chars` 截断前完成抽取）：
 
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_extract_path_runs_before_truncation -->
 ```json
 {
   "status_code": 200,
@@ -301,6 +358,7 @@ uv run mcp-server-api-client \
 
 光栅图片内联响应示例（同时附带 `ImageContent` 内容块供多模态识图；若传入 `"save_to_path": "./downloads/"` 则直接落盘并返回 `saved_to_path`）：
 
+<!-- Tested-By: tests/test_http_media_and_files.py#test_http_request_handles_raster_image_svg_and_oversized_image -->
 ```json
 {
   "status_code": 200,
@@ -315,7 +373,7 @@ uv run mcp-server-api-client \
 
 在多步接口联调场景（如先登录获取 Token 或 `Set-Cookie`，再连续请求业务接口）中，可通过命名 `ApiSession` 集中维护 `base_url`、默认请求头、`CookieJar` 与网络默认值，并直接在 `http_request(session=...)` 中复用：
 
-- `session_set`：创建或增量合并更新会话（`headers` 按大小写无关合并及传 `null`/`None` 删除单键，`cookies` 按名称精确匹配更新及传 `null`/`None` 删除，`base_url`/`proxy` 传空字符串清空）；
+- `session_set`：创建或增量合并更新会话（支持设置 `base_url`、`headers`、`cookies`、`verify_ssl`、`follow_redirects`、`timeout_seconds` 与 `proxy`；其中 `headers` 按大小写无关合并及传 `null`/`None` 删除单键，`cookies` 按名称精确匹配更新及传 `null`/`None` 删除，`base_url`/`proxy` 传空字符串清空）；
 - `session_get` / `session_list`：查看单个会话完整快照（含 `CookieJar` 条目）或列出全部活跃会话摘要（不存在时 `session_get` 抛出 `[NOT_FOUND]`）；
 - `session_clear`：幂等清理指定会话（不存在时返回 `found=false`）；
 - `http_request(session=...)`：相对路径保留 `base_url` 前缀拼接，完整绝对 URL 覆盖 `base_url`；请求级 `headers` / `cookies` 与网络参数单次优先覆盖（传 `proxy: ""` 可单次切回直连），临时 `cookies` 不污染会话 `CookieJar`。
@@ -352,11 +410,10 @@ uv run mcp-server-api-client \
 }
 ```
 
-`session_list` 与 `session_clear` 示例：
+`session_list` 返回示例：
 
 <!-- Tested-By: tests/test_sessions.py#test_session_crud_incremental_merge_and_idempotent_clear -->
 ```json
-// session_list {} 返回:
 {
   "sessions": [
     {
@@ -370,8 +427,12 @@ uv run mcp-server-api-client \
   ],
   "total": 1
 }
+```
 
-// session_clear {"session": "admin-api"} 返回:
+`session_clear`（`{"session": "admin-api"}`）返回示例：
+
+<!-- Tested-By: tests/test_sessions.py#test_session_crud_incremental_merge_and_idempotent_clear -->
+```json
 {
   "session": "admin-api",
   "cleared": true,
@@ -384,8 +445,8 @@ uv run mcp-server-api-client \
 针对大模型流式对话（`POST` + JSON Body 返回 `text/event-stream`）及后台长连接事件推送场景，支持单次聚合读取与受管 `SseSubscription` 后台环形缓冲池：
 
 - `sse_request`：支持全 HTTP 方法（默认 `GET`，常用 `POST`）、`params`、`headers`、`json`/`data`/`content`、`cookies`、`verify_ssl`、`follow_redirects`、`proxy` 与挂载 `ApiSession`（继承上下文并回写 `Set-Cookie`）；流式边界支持 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `30.0`）、`idle_timeout_seconds`、`max_events`（默认 `100`）、`stop_on_done`（默认遇到 `[DONE]` 正常结束）与 `parse_json`；
-- `sse_connect`：复用完整 HTTP 上下文与代理/TLS 配置，同步等待 HTTP 响应头握手成功后才创建受管 `SseSubscription` 并分配 `sse_id`（遇 `4xx`/`5xx`、非 SSE 响应或握手超时直接失败不留僵尸订阅）；
-- `sse_read_events`：默认推进内置游标并支持 `max_events`（默认 `50`）与 `timeout_seconds` 软等待（默认 `2.0s`，传 `0` 非阻塞排空），支持传入 `since_seq` 回放历史事件并报告溢出淘汰计数 `dropped_count`；
+- `sse_connect`：复用完整 HTTP 上下文与代理/TLS 配置，在 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `30.0`）内同步等待 HTTP 响应头握手成功后方创建受管 `SseSubscription` 并分配 `sse_id`（遇 `4xx`/`5xx`、非 SSE 响应或握手超时直接失败不留僵尸订阅）；
+- `sse_read_events`：默认推进内置游标并支持 `max_events`（默认 `50`）、`timeout_seconds` 软等待（默认 `2.0s`，传 `0` 非阻塞排空）、可选 `parse_json`（默认 `false` 自动解析 JSON 载荷）及可选 `since_seq` 回放历史事件（并报告溢出淘汰计数 `dropped_count`）；
 - `sse_list` / `sse_close`：查看全部活跃订阅的缓冲与空闲时长快照，或按 `sse_id` 幂等关闭释放订阅（服务退出时自动全部清理）。
 
 <!-- Tested-By: tests/test_sse.py#test_sse_request_parses_w3c_events_post_session_and_stop_conditions -->
@@ -420,31 +481,40 @@ uv run mcp-server-api-client \
 }
 ```
 
-`sse_connect` + `sse_read_events` + `sse_list` + `sse_close` 组合示例：
+`sse_connect`（`{"url": "https://api.example.com/sse/burst"}`）返回示例：
 
 <!-- Tested-By: tests/test_sse.py#test_sse_subscription_pool_cursor_replay_soft_wait_and_bounds -->
 ```json
-// 1) sse_connect {"url": "https://api.example.com/sse/burst"} 返回:
 {
   "sse_id": "sse-a1b2c3d4e5f6",
   "status_code": 200,
   "final_url": "https://api.example.com/sse/burst",
   "session": null
 }
+```
 
-// 2) sse_read_events {"sse_id": "sse-a1b2c3d4e5f6", "parse_json": true} 返回:
+`sse_read_events`（`{"sse_id": "sse-a1b2c3d4e5f6", "max_events": 10, "timeout_seconds": 0.0, "parse_json": true}`，环形容量 `3` 写入 `5` 条后消费）返回示例：
+
+<!-- Tested-By: tests/test_sse.py#test_sse_subscription_pool_cursor_replay_soft_wait_and_bounds -->
+```json
 {
   "sse_id": "sse-a1b2c3d4e5f6",
   "events": [
-    { "seq": 1, "id": "1", "event": "tick", "data": { "n": 1 } }
+    { "seq": 3, "id": "3", "event": "tick", "data": { "n": 3 } },
+    { "seq": 4, "id": "4", "event": "tick", "data": { "n": 4 } },
+    { "seq": 5, "id": "5", "event": "tick", "data": { "n": 5 } }
   ],
-  "dropped_count": 0,
+  "dropped_count": 2,
   "timed_out": false,
   "closed": false,
   "error": null
 }
+```
 
-// 3) sse_list {} 返回:
+`sse_list` 返回示例：
+
+<!-- Tested-By: tests/test_sse.py#test_sse_subscription_pool_cursor_replay_soft_wait_and_bounds -->
+```json
 {
   "subscriptions": [
     {
@@ -464,9 +534,17 @@ uv run mcp-server-api-client \
   ],
   "total": 1
 }
+```
 
-// 4) sse_close {"sse_id": "sse-a1b2c3d4e5f6"} 返回:
-{ "sse_id": "sse-a1b2c3d4e5f6", "closed": true, "found": true }
+`sse_close`（`{"sse_id": "sse-a1b2c3d4e5f6"}`）返回示例：
+
+<!-- Tested-By: tests/test_sse.py#test_sse_subscription_pool_cursor_replay_soft_wait_and_bounds -->
+```json
+{
+  "sse_id": "sse-a1b2c3d4e5f6",
+  "closed": true,
+  "found": true
+}
 ```
 
 ### 10. WebSocket 全双工 (`ws_send_once` / `ws_connect` / `ws_send` / `ws_recv` / `ws_list` / `ws_close`)
@@ -474,7 +552,7 @@ uv run mcp-server-api-client \
 针对实时双工指令交互与持久化 WebSocket 通道调试场景，提供一次性短交互与受管 `WsConnection` 后台全双工连接池（统一支持 `params`、`headers`、`cookies`、`verify_ssl`、`proxy` 与挂载 `ApiSession` 的 `http(s)->ws(s)` 地址映射及匹配 `CookieJar` Cookies 注入）：
 
 - `ws_send_once`：建立连接、按 `format`（`text`/`json`/`hex`）发送单条帧、等待最多 `max_messages`（默认 `1`）条响应或 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `5.0`）后优雅断开；
-- `ws_connect`：支持全量握手上下文与代理/TLS 配置，验证 WebSocket 升级握手成功后分配 `ws_id` 并启动后台接收缓冲，`session_clear` 不中断已建立的长连接；
+- `ws_connect`：支持全量握手上下文与代理/TLS 配置，在 `timeout_seconds`（未传时继承 `ApiSession` 或默认 `30.0`）内等待 WebSocket 升级握手成功后分配 `ws_id` 并启动后台接收缓冲，`session_clear` 不中断已建立的长连接；
 - `ws_send` / `ws_recv`：`ws_send` 支持 `text`/`json`/`hex` 发送并刷新活跃时间；`ws_recv` 支持 `max_messages`（默认 `50`）、软等待 `timeout_seconds`（默认 `5.0`，`0` 为非阻塞排空）与 `since_seq` 历史回溯，超时返回 `timed_out=True` 而不抛错，对端关闭准确返回 `closed`、`close_code` 与 `close_reason`；
 - `ws_list` / `ws_close`：查看全双工连接与环形缓冲快照，或幂等关闭释放连接（服务端退出时自动回收全部长连接）。
 
@@ -518,7 +596,18 @@ uv run mcp-server-api-client \
 }
 ```
 
-长连接全双工与对端关闭状态示例（分别对应 `ws_connect` + `ws_send` + `ws_recv`、`ws_recv` 捕获对端关闭及 `ws_list` / `ws_close`）：
+长连接全双工建连（`ws_connect`）、发送（`ws_send`）、读取（`ws_recv` 捕获对端关闭码）、状态查询（`ws_list`）与幂等关闭（`ws_close`）典型入参及返回示例：
+
+`ws_connect` 入参：
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "url": "ws://api.example.com/ws/burst?count=5"
+}
+```
+
+`ws_connect` 返回：
 
 <!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
 ```json
@@ -530,6 +619,19 @@ uv run mcp-server-api-client \
 }
 ```
 
+`ws_send` 入参（向受管连接发送 JSON 帧）：
+
+<!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
+```json
+{
+  "ws_id": "ws-a1b2c3d4e5f6",
+  "message": { "ping": 1 },
+  "format": "json"
+}
+```
+
+`ws_send` 返回：
+
 <!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
 ```json
 {
@@ -538,6 +640,8 @@ uv run mcp-server-api-client \
   "sent_bytes": 11
 }
 ```
+
+`ws_recv`（`{"ws_id": "ws-b2c3d4e5f6a7", "timeout_seconds": 0.5}`，捕获对端主动关闭状态码与原因）返回：
 
 <!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
 ```json
@@ -554,6 +658,8 @@ uv run mcp-server-api-client \
   "error": null
 }
 ```
+
+`ws_list` 返回：
 
 <!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
 ```json
@@ -577,6 +683,8 @@ uv run mcp-server-api-client \
   "total": 1
 }
 ```
+
+`ws_close`（`{"ws_id": "ws-b2c3d4e5f6a7"}`）返回：
 
 <!-- Tested-By: tests/test_ws.py#test_ws_connection_pool_duplex_cursor_close_info_and_limits -->
 ```json
@@ -655,6 +763,7 @@ uv run mcp-server-api-client \
 ├── CODE_OF_CONDUCT.md              # 社区行为准则
 ├── CONTEXT.md                      # 领域统一语言词汇表 (ApiSession / SseSubscription / WsConnection)
 ├── CONTRIBUTING.md                 # 贡献指南与提交/发版规范
+├── Dockerfile                      # 基于 python:3.11-slim 非 root 用户生产容器镜像
 ├── LICENSE                         # 开源许可证 (Apache-2.0)
 ├── pyproject.toml                  # Python 项目元数据、依赖与 Ruff/pytest 配置
 ├── README.md                       # 项目主文档

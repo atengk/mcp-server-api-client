@@ -6,6 +6,10 @@
 
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
+
 import pytest
 from mcp.server.mcpserver import MCPServer
 
@@ -93,3 +97,86 @@ def test_cli_invokes_runner_with_parsed_server_config() -> None:
 
     assert exit_code == 0
     assert captured_calls == [("mcp-server-api-client", "streamable-http", "127.0.0.1", 8123)]
+
+
+EXPECTED_TOOLS: frozenset[str] = frozenset(
+    {
+        "http_request",
+        "session_set",
+        "session_get",
+        "session_list",
+        "session_clear",
+        "sse_request",
+        "sse_connect",
+        "sse_read_events",
+        "sse_list",
+        "sse_close",
+        "ws_send_once",
+        "ws_connect",
+        "ws_send",
+        "ws_recv",
+        "ws_list",
+        "ws_close",
+    }
+)
+
+
+async def test_create_mcp_server_registers_exact_16_orthogonal_tools() -> None:
+    """验证默认创建的服务端严格暴露全部 16 个正交工具并具备完整元数据。"""
+    mcp = create_mcp_server()
+    tools = await mcp.list_tools()
+    tool_names = [tool.name for tool in tools]
+
+    assert len(tool_names) == 16
+    assert set(tool_names) == EXPECTED_TOOLS
+    for tool in tools:
+        assert tool.description
+        assert tool.input_schema is not None
+
+
+def test_dockerfile_security_and_entrypoint_contract() -> None:
+    """验证 Dockerfile 基于 python:3.11-slim、使用非 root 用户并兼容忽略规则。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    dockerfile = repo_root / "Dockerfile"
+    assert dockerfile.is_file()
+    df_text = dockerfile.read_text(encoding="utf-8")
+    assert "python:3.11-slim" in df_text
+    assert 'ENTRYPOINT ["mcp-server-api-client"]' in df_text
+
+    user_lines = [line.strip() for line in df_text.splitlines() if line.strip().startswith("USER ")]
+    assert user_lines
+    for user_line in user_lines:
+        uid_token = user_line.removeprefix("USER ").strip().split(":", 1)[0]
+        assert uid_token not in ("root", "0")
+
+    dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8")
+    for required_ctx in ("src", "pyproject.toml", "uv.lock", "README.md", "LICENSE"):
+        assert required_ctx not in {
+            line.strip().rstrip("/")
+            for line in dockerignore.splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        }
+
+
+def test_readme_traceability_and_json_contract() -> None:
+    """验证 README.md 覆盖全量 16 个工具、所有 Tested-By 真实可溯源且 JSON 块合法。"""
+    repo_root = Path(__file__).resolve().parent.parent
+    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
+    assert "file:///" not in readme_text
+    for tool_name in EXPECTED_TOOLS:
+        assert tool_name in readme_text
+
+    tested_by_refs = re.findall(r"<!--\s*Tested-By:\s*([^#>\s]+)#([^\s>]+)\s*-->", readme_text)
+    assert len(tested_by_refs) >= 12
+    for rel_file, func_name in tested_by_refs:
+        test_file = repo_root / rel_file
+        assert test_file.is_file(), f"Tested-By 文件不存在: {rel_file}"
+        src = test_file.read_text(encoding="utf-8")
+        assert re.search(rf"^\s*(?:async\s+)?def\s+{re.escape(func_name)}\b", src, re.MULTILINE), (
+            f"Tested-By 未找到测试函数: {rel_file}#{func_name}"
+        )
+
+    json_blocks = re.findall(r"```json\r?\n(.*?)\r?\n```", readme_text, re.DOTALL)
+    assert len(json_blocks) >= 10
+    for block in json_blocks:
+        json.loads(block)
